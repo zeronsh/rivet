@@ -8,7 +8,7 @@ import "core:net"
 import "core:os"
 import "core:slice"
 import "core:strings"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
 
 @(private)

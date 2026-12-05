@@ -8,7 +8,7 @@ import "core:encoding/json"
 import "core:reflect"
 import "core:strconv"
 import "core:strings"
-import "bare"
+import "pkg:github.com/zeronsh/odinlibs/bare"
 
 Encoding :: enum {
 	Json,

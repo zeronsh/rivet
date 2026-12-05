@@ -15,10 +15,10 @@ import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import "core:time"
-import "bare"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/bare"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
-import "websocket"
+import "pkg:github.com/zeronsh/odinlibs/websocket"
 
 REQUEST_TIMEOUT :: 30 * time.Second
 MAX_POLL_MS :: 1000

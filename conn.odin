@@ -11,8 +11,8 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
-import "bare"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/bare"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
 
 Conn_Kind :: enum {

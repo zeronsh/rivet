@@ -11,8 +11,8 @@ import "core:sync"
 import "core:sys/posix"
 import "core:thread"
 import "core:time"
-import "bare"
-import "websocket"
+import "pkg:github.com/zeronsh/odinlibs/bare"
+import "pkg:github.com/zeronsh/odinlibs/websocket"
 
 CONN_OPEN_TIMEOUT_MS :: 20_000
 CONN_RETRY_MIN_MS :: 250

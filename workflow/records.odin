@@ -2,7 +2,7 @@ package workflow
 
 import "base:runtime"
 import "core:encoding/endian"
-import "../bare"
+import "pkg:github.com/zeronsh/odinlibs/bare"
 import rivet ".."
 
 RECORD_VERSION :: u16(1)

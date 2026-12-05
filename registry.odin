@@ -2,7 +2,7 @@ package rivet
 
 import "base:runtime"
 import "core:mem"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/http"
 
 Options :: struct {
 	display_name:              string,

@@ -6,8 +6,8 @@ import "core:fmt"
 import "core:net"
 import "core:os"
 import "core:strings"
-import "http"
-import "websocket"
+import "pkg:github.com/zeronsh/odinlibs/http"
+import "pkg:github.com/zeronsh/odinlibs/websocket"
 
 Client :: struct {
 	endpoint:   string,

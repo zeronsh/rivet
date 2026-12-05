@@ -10,59 +10,57 @@ permissions:
   contents: read
 
 env:
-  ODIN_VERSION: dev-2026-12
+  OPM_VERSION: v0.2.0
 
 jobs:
   test:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - os: ubuntu-latest
-            asset: linux-amd64
-          - os: macos-latest
-            asset: macos-arm64
+        os: [ubuntu-latest, macos-latest]
     runs-on: ${{ matrix.os }}
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - name: Install libcurl
         if: runner.os == 'Linux'
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
-      - name: Install Odin
+      - name: Install opm
         run: |
-          mkdir -p "$RUNNER_TEMP/odin"
-          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/$ODIN_VERSION/odin-${{ matrix.asset }}-$ODIN_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP/odin" --strip-components=1
-          echo "$RUNNER_TEMP/odin" >> "$GITHUB_PATH"
+          curl -fsSL "https://raw.githubusercontent.com/zeronsh/opm/$OPM_VERSION/install.sh" | OPM_INSTALL_DIR="$HOME/.local/bin" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
+      - name: Install dependencies and the pinned compiler
+        run: opm sync --locked
       - name: Unit tests
         run: |
-          for package in . bare protocol cron workflow; do
-            odin test "$package" -vet-unused
+          for package in . protocol cron workflow; do
+            opm test "$package" --locked -vet-unused
           done
-      - name: Check every package
+      - name: Check the probes
         run: |
-          for package in http websocket; do
-            odin check "$package" -no-entry-point
-          done
-          odin check e2e
-          odin check workflow/e2e
+          opm check e2e --locked
+          opm check workflow/e2e --locked
 
   e2e:
     runs-on: ubuntu-latest
+    env:
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
       - name: Install libcurl
         run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
-      - name: Install Odin
+      - name: Install opm
         run: |
-          mkdir -p "$RUNNER_TEMP/odin"
-          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/$ODIN_VERSION/odin-linux-amd64-$ODIN_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP/odin" --strip-components=1
-          echo "$RUNNER_TEMP/odin" >> "$GITHUB_PATH"
+          curl -fsSL "https://raw.githubusercontent.com/zeronsh/opm/$OPM_VERSION/install.sh" | OPM_INSTALL_DIR="$HOME/.local/bin" sh
+          echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Start rivetdev/engine
         run: scripts/engine.sh
       - name: Build the probes
         run: |
-          odin build e2e -out:sdk-probe
-          odin build workflow/e2e -out:wf-probe
+          opm sync --locked
+          opm build e2e --locked -out:sdk-probe
+          opm build workflow/e2e --locked -out:wf-probe
       - name: SDK probe
         env:
           RIVET_ENDPOINT: http://127.0.0.1:6420

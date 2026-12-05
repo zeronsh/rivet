@@ -6,7 +6,7 @@ import "core:mem/virtual"
 import "core:net"
 import "core:strings"
 import "core:sync"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
 
 Stream :: struct {

@@ -7,7 +7,7 @@ import "core:encoding/endian"
 import "core:log"
 import "core:mem/virtual"
 import "core:sync"
-import "bare"
+import "pkg:github.com/zeronsh/odinlibs/bare"
 import "protocol"
 
 @(private)

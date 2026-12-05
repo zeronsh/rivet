@@ -6,7 +6,7 @@ import "core:mem/virtual"
 import "core:sync"
 import "core:thread"
 import "core:time"
-import "http"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
 
 Context :: struct {

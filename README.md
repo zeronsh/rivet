@@ -18,9 +18,8 @@
 | `rivet/workflow` | durable workflows |
 | `rivet/cron` | cron expressions |
 | `rivet/protocol` | the envoy and client protocols |
-| `rivet/bare` | the BARE codec |
-| `rivet/http` | an HTTP server with streaming responses, and a client on libcurl |
-| `rivet/websocket` | the websocket transport |
+
+HTTP, websockets and the BARE codec come from [odinlibs](https://github.com/zeronsh/odinlibs), which opm installs with rivet.
 
 ## Install
 
@@ -37,7 +36,7 @@ import "libs:rivet/workflow"
 
 Libraries should import the canonical path instead: `import "pkg:github.com/zeronsh/rivet"`.
 
-`rivet/http` links libcurl (`libcurl4-openssl-dev` on Debian and Ubuntu; macOS ships it).
+The HTTP and websocket transports link libcurl (`libcurl4-openssl-dev` on Debian and Ubuntu; macOS ships it).
 
 ## An actor
 
@@ -94,15 +93,15 @@ count, err := rivet.call(handle, counter.increment, {amount = 1})
 ## Development
 
 ```console
-$ odin test .            # and bare, protocol, cron, workflow
+$ opm test .             # and protocol, cron, workflow
 $ scripts/engine.sh      # rivetdev/engine 3.1.1 on :6420, admin token "dev"
-$ odin build e2e -out:sdk-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./sdk-probe
-$ odin build workflow/e2e -out:wf-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./wf-probe
+$ opm build e2e -out:sdk-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./sdk-probe
+$ opm build workflow/e2e -out:wf-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./wf-probe
 ```
 
 The probes host their own actors and check them live against the engine: 44 checks for the SDK, and a workflow run through a long sleep, an alarm and a replay.
 
-The packages import each other by relative path, so the repository builds without opm or collection flags.
+opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
 
 Releasing: tag `vX.Y.Z` and push the tag.
 

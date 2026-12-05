@@ -4,7 +4,7 @@ import "core:bytes"
 import "core:encoding/hex"
 import "core:strings"
 import "core:testing"
-import "../bare"
+import "pkg:github.com/zeronsh/odinlibs/bare"
 
 FIXTURES :: #load("testdata/fixtures.txt", string)
 

@@ -7,9 +7,9 @@ import "core:strings"
 import "core:sync"
 import "core:thread"
 import "core:time"
-import "../http"
+import "pkg:github.com/zeronsh/odinlibs/http"
 import rivet ".."
-import "../websocket"
+import "pkg:github.com/zeronsh/odinlibs/websocket"
 
 Probe :: struct {}
 

@@ -3,7 +3,7 @@ package rivet
 import "base:runtime"
 import "core:mem"
 import "core:reflect"
-import "bare"
+import "pkg:github.com/zeronsh/odinlibs/bare"
 
 INSPECTOR_PROTOCOL_VERSION :: u16(6)
 
