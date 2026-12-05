@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  ODIN_VERSION: dev-2026-12
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: linux-amd64
+          - os: macos-latest
+            asset: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libcurl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+      - name: Install Odin
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin"
+          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/$ODIN_VERSION/odin-${{ matrix.asset }}-$ODIN_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP/odin" --strip-components=1
+          echo "$RUNNER_TEMP/odin" >> "$GITHUB_PATH"
+      - name: Unit tests
+        run: |
+          for package in . bare protocol cron workflow; do
+            odin test "$package" -vet-unused
+          done
+      - name: Check every package
+        run: |
+          for package in http websocket; do
+            odin check "$package" -no-entry-point
+          done
+          odin check e2e
+          odin check workflow/e2e
+
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install libcurl
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libcurl4-openssl-dev
+      - name: Install Odin
+        run: |
+          mkdir -p "$RUNNER_TEMP/odin"
+          curl -fsSL "https://github.com/odin-lang/Odin/releases/download/$ODIN_VERSION/odin-linux-amd64-$ODIN_VERSION.tar.gz" | tar -xz -C "$RUNNER_TEMP/odin" --strip-components=1
+          echo "$RUNNER_TEMP/odin" >> "$GITHUB_PATH"
+      - name: Start rivetdev/engine
+        run: scripts/engine.sh
+      - name: Build the probes
+        run: |
+          odin build e2e -out:sdk-probe
+          odin build workflow/e2e -out:wf-probe
+      - name: SDK probe
+        env:
+          RIVET_ENDPOINT: http://127.0.0.1:6420
+          RIVET_TOKEN: dev
+        run: timeout 600 ./sdk-probe
+      - name: Workflow probe
+        env:
+          RIVET_ENDPOINT: http://127.0.0.1:6420
+          RIVET_TOKEN: dev
+        run: timeout 600 ./wf-probe
+      - name: Engine logs
+        if: failure()
+        run: docker logs rivet-engine 2>&1 | tail -200

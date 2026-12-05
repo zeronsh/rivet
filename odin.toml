@@ -1,0 +1,6 @@
+[package]
+name = "rivet"
+version = "0.1.0"
+module = "github.com/zeronsh/rivet"
+
+[dependencies]
