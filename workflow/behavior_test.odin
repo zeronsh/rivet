@@ -410,7 +410,7 @@ join_calls: int
 join_flow :: proc(wf: ^Workflow) -> Error {
 	work :: proc(ctx: ^rivet.Context, n: int) -> (int, rivet.Error) {
 		sync.atomic_add(&join_calls, 1)
-		time.sleep(20 * time.Millisecond)
+		time.sleep(200 * time.Millisecond)
 		return n * 10, nil
 	}
 	quick :: proc(wf: ^Workflow, n: int) -> (int, Error) {
@@ -438,7 +438,7 @@ join_runs_branches_concurrently_and_merges_yields :: proc(t: ^testing.T) {
 	elapsed := time.tick_since(started)
 	testing.expect_value(t, first.state, State.Sleeping)
 	testing.expect_value(t, join_calls, 2)
-	testing.expectf(t, elapsed < 40 * time.Millisecond, "branches ran sequentially: %v", elapsed)
+	testing.expectf(t, elapsed < 300 * time.Millisecond, "branches ran sequentially: %v", elapsed)
 	store := load_store(&memory)
 	record := store.entries["fan"].kind.(Join_Record)
 	testing.expect_value(t, find_branch(record.branches, "quick").status, Branch_Status.Completed)
