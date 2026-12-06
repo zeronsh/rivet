@@ -14,8 +14,8 @@ module = "github.com/zeronsh/odinlibs"
 source = "git"
 git = "https://github.com/zeronsh/odinlibs"
 branch = "async"
-commit = "71ba1acf836949021abf290c83d4752899afca43"
-hash = "sha256-0f1080cd87e89456801b3319f321b0be9841df1f5dd4d1bfae653d71ee50cccc"
+commit = "613436d4e0638fd3f6e67675a8e4a6899b7bc008"
+hash = "sha256-918b0791d96daad56c915748bc03655f15fd2d5804b68027cb802fa908a00fee"
 aliases = ["odinlibs"]
 
 [toolchain]
