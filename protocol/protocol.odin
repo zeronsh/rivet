@@ -1,6 +1,6 @@
 package protocol
 
-VERSION :: 9
+VERSION :: 11
 
 Id :: string
 Json :: string
@@ -345,10 +345,22 @@ Event_Actor_Set_Alarm :: struct {
 	alarm_ts: Maybe(i64),
 }
 
+// Every schedule entry due at or before `through_ts` finished, and the alarm for the next one
+// was pushed. Sent after every schedule pass, behind the pass's Event_Actor_Set_Alarm. (v11)
+Event_Actor_Ack_Alarm :: struct {
+	through_ts: i64,
+}
+
+// A schedule pass with more than one due action is still running. Restarts the engine's ack
+// deadline; sent before each action after the first. (v11)
+Event_Actor_Alarm_Progress :: struct {}
+
 Event :: union #no_nil {
 	Event_Actor_Intent,
 	Event_Actor_State_Update,
 	Event_Actor_Set_Alarm,
+	Event_Actor_Ack_Alarm,
+	Event_Actor_Alarm_Progress,
 }
 
 Event_Wrapper :: struct {
@@ -645,6 +657,11 @@ Protocol_Metadata :: struct {
 	envoy_lost_threshold:      i64,
 	actor_stop_threshold:      i64,
 	max_response_payload_size: u64,
+	// Milliseconds over which the engine stops a stopping envoy's actors. (v10)
+	envoy_drain_period:        i64,
+	// Milliseconds the engine waits for an alarm ack or progress before it records the actor
+	// as lost. (v11)
+	alarm_ack_timeout:         i64,
 }
 
 To_Envoy_Init :: struct {
@@ -707,6 +724,12 @@ To_Envoy_Sqlite_Prove_Tail :: struct {
 	generation: u32,
 }
 
+// The engine's first message on a connection. A node with one connection ignores it. (v10)
+To_Envoy_Pre_Connect :: struct {
+	worker_id:         [16]byte,
+	envoy_connections: u32,
+}
+
 To_Envoy :: union #no_nil {
 	To_Envoy_Init,
 	To_Envoy_Commands,
@@ -723,4 +746,5 @@ To_Envoy :: union #no_nil {
 	To_Envoy_Sqlite_Execute_Response,
 	To_Envoy_Sqlite_Execute_Batch_Response,
 	To_Envoy_Sqlite_Prove_Tail,
+	To_Envoy_Pre_Connect,
 }

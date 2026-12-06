@@ -73,7 +73,7 @@ run_job :: proc(instance: ^Instance, job: Job) {
 	case Socket_Close_Job:
 		run_socket_close(instance, value)
 	case Alarm_Job:
-		run_alarm(instance)
+		run_alarm(instance, value)
 	case Closure_Job:
 		run_closure(instance, value)
 	}
@@ -131,12 +131,48 @@ run_hook :: proc(instance: ^Instance, ctx: ^Context, hook: string, timeout_ms: i
 }
 
 @(private)
+destroy_after_migration_abort :: proc(instance: ^Instance, ctx: ^Context) {
+	if instance.definition.hooks.on_destroy == nil {
+		return
+	}
+	if instance.vars == nil {
+		// onMigrate runs before createVars, so onDestroy gets zeroed vars.
+		if virtual.arena_init_growing(&instance.vars_arena) != nil {
+			return
+		}
+		instance.vars = alloc_vars(instance.definition, virtual.arena_allocator(&instance.vars_arena))
+	}
+	call_destroy :: proc(instance: ^Instance, ctx: ^Context) -> Error {
+		instance.definition.hooks.on_destroy(ctx, instance.vars)
+		return nil
+	}
+	if err := run_hook(instance, ctx, "onDestroy", instance.definition.options.sleep_grace_period_ms, call_destroy); err != nil {
+		log.warnf("rivet: %s %s onDestroy after onMigrate was stopped: %s", ctx.name, ctx.actor_id, error_string(err))
+	}
+}
+
+@(private)
 start_instance :: proc(instance: ^Instance, job: Start_Job) {
 	if phase_of(instance) != .Starting {
 		return
 	}
 	ctx := instance.ctx
 	if err := start_sequence(instance, &ctx, job); err != nil {
+		sync.mutex_lock(&instance.envoy.mutex)
+		reason, stopped := instance.startup_stop.?
+		sync.mutex_unlock(&instance.envoy.mutex)
+		if stopped && reason != .Lost {
+			// The engine stopped this generation during onMigrate: a clean stop, not a failed
+			// start. A destroy still runs onDestroy, bounded by the sleep grace period.
+			log.infof("rivet: %s %s stopped during onMigrate (%v)", ctx.name, ctx.actor_id, reason)
+			if reason == .Destroy || reason == .Stop_Intent {
+				destroy_after_migration_abort(instance, &ctx)
+			}
+			sync.mutex_lock(&instance.envoy.mutex)
+			stop_locked(instance, .Ok, "")
+			sync.mutex_unlock(&instance.envoy.mutex)
+			return
+		}
 		message := error_string(err)
 		log.errorf("rivet: %s %s failed to start: %s", instance.ctx.name, instance.ctx.actor_id, message)
 		sync.mutex_lock(&instance.envoy.mutex)
@@ -156,6 +192,7 @@ start_instance :: proc(instance: ^Instance, job: Start_Job) {
 		return
 	}
 	log.infof("rivet: started %s %s generation %d", ctx.name, ctx.actor_id, ctx.generation)
+	push_job(instance, Alarm_Job{after_start = true})
 	start_run_handler(instance)
 }
 
@@ -181,10 +218,21 @@ start_sequence :: proc(instance: ^Instance, ctx: ^Context, job: Start_Job) -> Er
 		migrate :: proc(ctx: ^Context, is_new: bool) -> Error {
 			return ctx.instance.definition.hooks.on_migrate(ctx, is_new)
 		}
+		sync.mutex_lock(&instance.envoy.mutex)
+		instance.migrating = true
+		sync.mutex_unlock(&instance.envoy.mutex)
 		dispatch: Dispatch
 		begin_dispatch(instance, ctx, &dispatch, definition.options.on_migrate_timeout_ms, "onMigrate", Lifecycle_Reply{})
 		err := sql_transaction(ctx, migrate, is_new)
-		if !end_dispatch(instance, ctx, &dispatch) {
+		owned := end_dispatch(instance, ctx, &dispatch)
+		sync.mutex_lock(&instance.envoy.mutex)
+		instance.migrating = false
+		_, stopped := instance.startup_stop.?
+		sync.mutex_unlock(&instance.envoy.mutex)
+		if stopped {
+			return Remote_Error{status = 503, group = "actor", code = "stopping", message = "Actor stopped during onMigrate"}
+		}
+		if !owned {
 			return Remote_Error{status = 500, group = "actor", code = "callback_timed_out", message = "callback `onMigrate` timed out"}
 		}
 		if err != nil {

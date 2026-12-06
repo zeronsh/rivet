@@ -210,7 +210,28 @@ counter :: proc(ctx: ^rivet.Context, name: string) -> i64 {
 	return row.value
 }
 
+// An actor keyed "slow-migrate-*" holds onMigrate open until the engine stops it. The engine
+// delivers a stop to a starting actor only when it gives up on the start, so the scenario runs
+// against an engine with a short actor lost threshold (RIVET_PROBE_SCENARIO=slow-migrate).
+slow_migrate_started: bool
+slow_migrate_aborted: bool
+
+is_slow_migrate :: proc(ctx: ^rivet.Context) -> bool {
+	return len(ctx.key) > 0 && strings.has_prefix(ctx.key[0], "slow-migrate")
+}
+
 on_migrate :: proc(ctx: ^rivet.Context, is_new: bool) -> rivet.Error {
+	if is_slow_migrate(ctx) {
+		sync.atomic_store(&slow_migrate_started, true)
+		for _ in 0 ..< 600 {
+			if rivet.aborted(ctx) {
+				sync.atomic_store(&slow_migrate_aborted, true)
+				return nil
+			}
+			time.sleep(50 * time.Millisecond)
+		}
+		return nil
+	}
 	rivet.sql_exec(ctx, "CREATE TABLE IF NOT EXISTS counters (name TEXT PRIMARY KEY, value INTEGER NOT NULL); CREATE TABLE IF NOT EXISTS input (id INTEGER PRIMARY KEY CHECK (id = 1), label TEXT NOT NULL); CREATE TABLE IF NOT EXISTS rows (id INTEGER PRIMARY KEY, label TEXT NOT NULL, score REAL NOT NULL); CREATE TABLE IF NOT EXISTS tx_rows (id INTEGER PRIMARY KEY); CREATE TABLE IF NOT EXISTS facts (name TEXT PRIMARY KEY, value TEXT NOT NULL)") or_return
 	return nil
 }
@@ -549,6 +570,10 @@ main :: proc() {
 	_ = envoy_thread
 	time.sleep(2 * time.Second)
 
+	if os.get_env("RIVET_PROBE_SCENARIO", context.temp_allocator) == "slow-migrate" {
+		slow_migrate_scenario(client)
+	}
+
 	key := fmt.tprintf("probe-%d", time.to_unix_nanoseconds(time.now()))
 	handle, input_err := rivet.with_input(rivet.get_or_create(client, probe, key), Probe_Input{label = "hello"})
 	check("typed input encodes", input_err == nil, input_err)
@@ -661,6 +686,24 @@ main :: proc() {
 	_, gone_err := rivet.call(rivet.get(client, probe, key), stats, {})
 	check("destroyed actor is gone", gone_err != nil, remote_code(gone_err))
 
+	fmt.printfln("%d failures", failures)
+	os.exit(1 if failures > 0 else 0)
+}
+
+slow_migrate_scenario :: proc(client: rivet.Client) {
+	slow := rivet.get_or_create(client, probe, fmt.tprintf("slow-migrate-%d", time.to_unix_nanoseconds(time.now())))
+	starter := thread.create_and_start_with_poly_data(&slow, proc(slow: ^rivet.Handle(Probe, Probe_Input, Probe_Params)) {
+		_, _ = rivet.call(slow^, stats, {})
+	})
+	_ = starter
+	for _ in 0 ..< 300 {
+		if sync.atomic_load(&slow_migrate_aborted) {
+			break
+		}
+		time.sleep(100 * time.Millisecond)
+	}
+	check("onMigrate started", sync.atomic_load(&slow_migrate_started), slow_migrate_started)
+	check("the engine's stop during onMigrate reached the hook as aborted(ctx)", sync.atomic_load(&slow_migrate_aborted), slow_migrate_aborted)
 	fmt.printfln("%d failures", failures)
 	os.exit(1 if failures > 0 else 0)
 }

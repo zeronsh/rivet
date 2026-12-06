@@ -151,8 +151,32 @@ masked :: proc(err: Remote_Error) -> Remote_Error {
 	result := err
 	result.status = error_status(err.group, err.code)
 	if !is_public_error(err.group, err.code) {
-		result.message = INTERNAL_MESSAGE
+		result.message = private_error_message(err.group, err.code)
 		result.metadata = nil
 	}
 	return result
+}
+
+// Fixed client-facing text for private errors whose cause a client can act on (RivetKit 3.1.2).
+// Every other private error gets INTERNAL_MESSAGE, since its own message may hold
+// implementation details or user data.
+@(private)
+private_error_message :: proc(group, code: string) -> string {
+	switch group {
+	case "actor":
+		switch code {
+		case "shutdown_timeout":
+			return "The actor stopped before answering. The operation may have completed. Verify the outcome before retrying."
+		case "overloaded":
+			return "The actor is at capacity. Reduce concurrent requests to this actor. Retry with backoff only if the action is safe to repeat."
+		}
+	case "sqlite":
+		switch code {
+		case "storage_overloaded":
+			return "SQLite storage could not accept a request. If failures increase with load, reduce concurrent database operations. Retry the action with backoff only if it is safe to repeat."
+		case "remote_indeterminate_result":
+			return "The SQLite operation may have completed, but Rivet did not receive confirmation. Verify the outcome before retrying the action. If you cannot verify it, retry only if the action is safe to repeat."
+		}
+	}
+	return INTERNAL_MESSAGE
 }

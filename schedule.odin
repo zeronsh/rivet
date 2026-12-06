@@ -486,13 +486,6 @@ sync_alarm :: proc(ctx: ^Context, force := false) -> Error {
 	}
 	sync.mutex_unlock(&envoy.mutex)
 	wake(envoy)
-	if changed {
-		value: Sql_Value
-		if has_next {
-			value = next
-		}
-		_ = sql_execute(ctx, "UPDATE _rivet_runtime SET last_pushed_alarm = ? WHERE id = 1", value, allocator = context.temp_allocator) or_return
-	}
 	inspector_schedules_changed(instance)
 	return nil
 }
@@ -518,31 +511,76 @@ Due_Fire :: struct {
 }
 
 @(private)
-run_alarm :: proc(instance: ^Instance) {
-	consume_run_wake(instance)
+run_alarm :: proc(instance: ^Instance, job: Alarm_Job) {
+	if !job.after_start {
+		consume_run_wake(instance)
+	}
 	run_due_schedules(instance)
 }
 
+// A schedule pass: claims every entry due at the scan time, runs them in order, then acks the
+// engine's fired alarm through the scan time (protocol v11). The ack goes out behind the alarm
+// the pass pushed. A pass that never scanned, or whose claim failed, sends no ack, so the
+// engine retries the wake.
 @(private)
 run_due_schedules :: proc(instance: ^Instance) {
 	if phase_of(instance) != .Running {
 		return
 	}
 	ctx := instance.ctx
-	if err := fire_due(instance, &ctx); err != nil {
+	scanned_at, err := fire_due(instance, &ctx)
+	if err != nil {
 		log.errorf("rivet: %s %s schedule failed: %s", ctx.name, ctx.actor_id, error_string(err))
 	}
-	if err := sync_alarm(&ctx); err != nil {
-		log.errorf("rivet: %s %s failed to sync alarm: %s", ctx.name, ctx.actor_id, error_string(err))
+	if sync_err := sync_alarm(&ctx); sync_err != nil {
+		log.errorf("rivet: %s %s failed to sync alarm: %s", ctx.name, ctx.actor_id, error_string(sync_err))
+	}
+	if err == nil {
+		queue_alarm_event(instance, protocol.Event_Actor_Ack_Alarm{through_ts = scanned_at})
 	}
 }
 
 @(private)
-fire_due :: proc(instance: ^Instance, ctx: ^Context) -> Error {
+queue_alarm_event :: proc(instance: ^Instance, event: protocol.Event) {
+	envoy := instance.envoy
+	sync.mutex_lock(&envoy.mutex)
+	queue_event_locked(instance, event)
+	sync.mutex_unlock(&envoy.mutex)
+	wake(envoy)
+}
+
+@(private)
+DEFAULT_ALARM_ACK_TIMEOUT_MS :: 300_000
+@(private)
+MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS :: 5_000
+
+// How long one scheduled action may run before it is recorded as timed out: the action timeout,
+// capped below the engine's alarm ack deadline by a tenth of it (at least 5 s), and never below
+// half the deadline. Matches RivetKit 3.1.2.
+@(private)
+scheduled_action_timeout :: proc(instance: ^Instance) -> int {
+	envoy := instance.envoy
+	sync.mutex_lock(&envoy.mutex)
+	ack_timeout := envoy.metadata.alarm_ack_timeout if envoy.has_metadata else 0
+	sync.mutex_unlock(&envoy.mutex)
+	return scheduled_action_limit(ack_timeout, instance.definition.options.action_timeout_ms)
+}
+
+@(private)
+scheduled_action_limit :: proc(alarm_ack_timeout: i64, action_timeout_ms: int) -> int {
+	ack := alarm_ack_timeout if alarm_ack_timeout > 0 else DEFAULT_ALARM_ACK_TIMEOUT_MS
+	margin := max(ack / 10, MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS)
+	limit := max(ack - margin, ack / 2)
+	return min(action_timeout_ms, int(limit))
+}
+
+@(private)
+fire_due :: proc(instance: ^Instance, ctx: ^Context) -> (scanned_at: i64, err: Error) {
 	now := now_ms()
+	scanned_at = now
 	rows := sql_query(ctx, Schedule_Row, "SELECT " + SCHEDULE_COLUMNS + " FROM _rivet_schedule_events WHERE trigger_at <= ? ORDER BY trigger_at, event_id", now) or_return
 	if len(rows) == 0 {
-		return nil
+		return
 	}
 	fires := make([dynamic]Due_Fire, 0, len(rows))
 	claims := make([dynamic]Statement)
@@ -607,17 +645,21 @@ fire_due :: proc(instance: ^Instance, ctx: ^Context) -> Error {
 	if len(fires) > 0 {
 		_ = sync_alarm(ctx)
 	}
-	for &due in fires {
+	timeout := scheduled_action_timeout(instance)
+	for &due, index in fires {
 		if phase_of(instance) != .Running {
 			break
 		}
-		dispatch_scheduled(instance, ctx, &due)
+		if index > 0 {
+			queue_alarm_event(instance, protocol.Event_Actor_Alarm_Progress{})
+		}
+		dispatch_scheduled(instance, ctx, &due, timeout)
 	}
 	if instance.history_inserts >= HISTORY_PRUNE_EVERY {
 		instance.history_inserts = 0
 		_, _ = sql_execute(ctx, "DELETE FROM _rivet_schedule_history WHERE id NOT IN (SELECT id FROM _rivet_schedule_history ORDER BY fired_at DESC, id DESC LIMIT ?)", i64(MAX_ACTOR_HISTORY - HISTORY_PRUNE_EVERY))
 	}
-	return nil
+	return
 }
 
 @(private)
@@ -648,12 +690,17 @@ next_trigger :: proc(row: Schedule_Row, now: i64) -> (next: i64, ok: bool) {
 }
 
 @(private)
-dispatch_scheduled :: proc(instance: ^Instance, base: ^Context, due: ^Due_Fire) {
+dispatch_scheduled :: proc(instance: ^Instance, base: ^Context, due: ^Due_Fire, timeout_ms: int) {
 	ctx := base^
 	ctx.scheduled = due.fire
-	_, output_err, owned := invoke_action(instance, &ctx, due.row.action, due.row.args, nil)
+	_, output_err, owned := invoke_action(instance, &ctx, due.row.action, due.row.args, nil, timeout_ms)
 	if !owned {
-		output_err = Remote_Error{status = 408, group = "actor", code = "action_timed_out", message = "Action timed out"}
+		if timeout_ms < instance.definition.options.action_timeout_ms {
+			// Cut short to stay inside the engine's alarm ack deadline, as RivetKit 3.1.2 records it.
+			output_err = Remote_Error{group = "schedule", code = "timeout", message = fmt.tprintf("Scheduled action did not complete within %d ms.", timeout_ms)}
+		} else {
+			output_err = Remote_Error{status = 408, group = "actor", code = "action_timed_out", message = "Action timed out"}
+		}
 	}
 	if output_err != nil {
 		log.warnf("rivet: %s %s scheduled %s failed: %s", ctx.name, ctx.actor_id, due.row.action, error_string(output_err))

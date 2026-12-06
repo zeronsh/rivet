@@ -441,7 +441,8 @@ run_socket_open :: proc(instance: ^Instance, job: Socket_Open_Job) {
 	}
 	if setup, failed := conn.setup_error.?; failed {
 		code: u16 = 1003 if setup.code == "unsupported_websocket_encoding" else 1011
-		reason := "actor.unsupported_websocket_encoding" if code == 1003 else "Server Error"
+		// RivetKit 3.1.2 closes a rejected open with the error's `group.code`.
+		reason := strings.concatenate({setup.group, ".", setup.code}, context.temp_allocator)
 		sync.mutex_lock(&envoy.mutex)
 		send_tunnel_locked(envoy, conn.key, protocol.To_Rivet_Web_Socket_Close{code = code, reason = reason})
 		delete_key(&envoy.sockets, conn.key)
@@ -616,13 +617,13 @@ handle_subscription :: proc(instance: ^Instance, ctx: ^Context, conn: ^Conn, req
 }
 
 @(private)
-invoke_action :: proc(instance: ^Instance, ctx: ^Context, name: string, args: []byte, reply: Dispatch_Reply) -> (output: []byte, err: Error, owned: bool) {
+invoke_action :: proc(instance: ^Instance, ctx: ^Context, name: string, args: []byte, reply: Dispatch_Reply, timeout_ms := 0) -> (output: []byte, err: Error, owned: bool) {
 	entry, found := instance.definition.actions[name]
 	if !found {
 		message := strings.concatenate({"Action `", name, "` was not found."}, context.temp_allocator)
 		return nil, Remote_Error{status = 404, group = "actor", code = "action_not_found", message = message}, true
 	}
-	timeout := instance.definition.options.action_timeout_ms
+	timeout := timeout_ms if timeout_ms > 0 else instance.definition.options.action_timeout_ms
 	dispatch: Dispatch
 	begin_dispatch(instance, ctx, &dispatch, timeout, "", reply)
 	output, err = entry.invoke(entry.handler, ctx, instance.vars, args, context.allocator)

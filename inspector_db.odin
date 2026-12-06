@@ -377,7 +377,7 @@ inspector_write_json :: proc(builder: ^strings.Builder, value: cbor.Value) -> bo
 	return true
 }
 
-@(private = "file")
+@(private)
 inspector_write_json_float :: proc(builder: ^strings.Builder, value: f64) {
 	if math.is_nan(value) || math.is_inf(value) {
 		strings.write_string(builder, "null")

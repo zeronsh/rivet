@@ -356,22 +356,11 @@ cbor_map_get :: proc(value: cbor.Value, name: string) -> (found: cbor.Value, ok:
 }
 
 cbor_to_json :: proc(data: []byte, allocator := context.allocator) -> (text: []byte, err: Error) {
-	if len(data) == 0 {
-		return slice_clone(transmute([]byte)string("null"), allocator), nil
-	}
-	value, decode_err := cbor.decode(string(data), allocator = context.temp_allocator)
-	if decode_err != nil {
+	converted, ok := client_json_from_cbor(data, allocator)
+	if !ok {
 		return nil, .Decode_Failed
 	}
-	converted, convert_err := cbor.to_json(value, context.temp_allocator)
-	if convert_err != nil {
-		return nil, .Encode_Failed
-	}
-	encoded, marshal_err := json.marshal(converted, allocator = allocator)
-	if marshal_err != nil {
-		return nil, .Encode_Failed
-	}
-	return encoded, nil
+	return transmute([]byte)converted, nil
 }
 
 json_to_cbor :: proc(value: json.Value, allocator := context.allocator) -> (data: []byte, err: Error) {

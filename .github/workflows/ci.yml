@@ -55,6 +55,9 @@ jobs:
           curl -fsSL "https://raw.githubusercontent.com/zeronsh/opm/$OPM_VERSION/install.sh" | OPM_INSTALL_DIR="$HOME/.local/bin" sh
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
       - name: Start rivetdev/engine
+        # A short ack deadline turns a missing alarm ack into a recorded wake failure.
+        env:
+          RIVET_ALARM_ACK_TIMEOUT_MS: "5000"
         run: scripts/engine.sh
       - name: Build the probes
         run: |
@@ -71,6 +74,19 @@ jobs:
           RIVET_ENDPOINT: http://127.0.0.1:6420
           RIVET_TOKEN: dev
         run: timeout 600 ./wf-probe
+      - name: No actor wake failures
+        run: sleep 8 && scripts/wake-failures.sh
+      - name: Restart the engine with short start thresholds
+        # The engine stops a starting actor only when it gives up on the start.
+        env:
+          RIVET_ENGINE_ENV: RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000
+        run: scripts/engine.sh
+      - name: Stop during onMigrate
+        env:
+          RIVET_ENDPOINT: http://127.0.0.1:6420
+          RIVET_TOKEN: dev
+          RIVET_PROBE_SCENARIO: slow-migrate
+        run: timeout 120 ./sdk-probe
       - name: Engine logs
         if: failure()
         run: docker logs rivet-engine 2>&1 | tail -200

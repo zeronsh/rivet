@@ -160,12 +160,14 @@ Envoy :: struct {
 	requests:        map[Tunnel_Key]^Tunnel_Request,
 	streams:         map[Tunnel_Key]^Response_Stream,
 	metadata:        protocol.Protocol_Metadata,
+	has_metadata:    bool,
 	last_contact_ms: i64,
 	workers:         Workers,
 	draining:        bool,
 	finished:        bool,
 	stopping_sent:   bool,
 	drain_deadline:  i64,
+	drain_sweep_at:  i64,
 	terminal:        bool,
 }
 
@@ -192,6 +194,8 @@ Instance :: struct {
 	phase:             Phase,
 	stop_kind:         Stop_Kind,
 	stop_received:     bool,
+	migrating:         bool,
+	startup_stop:      Maybe(protocol.Stop_Actor_Reason),
 	mailbox_mutex:     sync.Mutex,
 	mailbox:           queue.Queue(Job),
 	scheduled:         bool,
@@ -356,8 +360,13 @@ Socket_Close_Job :: struct {
 	reason: string,
 }
 
+// Runs a schedule pass. `after_start` is the pass every start runs (as RivetKit does), which
+// acks an alarm the engine fired to wake the actor even when nothing is due; it leaves the run
+// wake to the start itself.
 @(private)
-Alarm_Job :: struct {}
+Alarm_Job :: struct {
+	after_start: bool,
+}
 
 @(private)
 Closure_Job :: struct {
@@ -558,7 +567,7 @@ metadata_message :: proc(envoy: ^Envoy) -> protocol.To_Rivet {
 		strings.write_byte(&builder, '}')
 		names[name] = {metadata = strings.to_string(builder)}
 	}
-	return protocol.To_Rivet_Metadata{prepopulate_actor_names = names, metadata = `{"rivetkit":{"version":"3.1.1"}}`}
+	return protocol.To_Rivet_Metadata{prepopulate_actor_names = names, metadata = `{"rivetkit":{"version":"3.1.2"}}`}
 }
 
 @(private)
@@ -679,7 +688,10 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		envoy.last_contact_ms = now_ms()
 		write_message(conn, protocol.To_Rivet_Pong{ts = value.ts})
 	case protocol.To_Envoy_Init:
+		sync.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
+		envoy.has_metadata = true
+		sync.mutex_unlock(&envoy.mutex)
 		envoy.last_contact_ms = now_ms()
 		log.infof("rivet: connected to %s as %s", envoy.config.endpoint, envoy.key)
 		resend_unacked(envoy)
@@ -687,6 +699,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		for command in value {
 			handle_command(envoy, command)
 		}
+		ack_commands(conn, value)
 	case protocol.To_Envoy_Ack_Events:
 		acknowledge(envoy, value.last_event_checkpoints)
 	case protocol.To_Envoy_Kv_Response:
@@ -704,7 +717,10 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 	     protocol.To_Envoy_Sqlite_Commit_Stage_Begin_Response,
 	     protocol.To_Envoy_Sqlite_Commit_Stage_Segment_Response,
 	     protocol.To_Envoy_Sqlite_Commit_Finalize_Response,
-	     protocol.To_Envoy_Sqlite_Prove_Tail:
+	     protocol.To_Envoy_Sqlite_Prove_Tail,
+	     protocol.To_Envoy_Pre_Connect:
+	// One connection per node, so there is no engine to choose between: RivetKit's
+	// single-connection transport ignores the pre-connect the same way.
 	}
 }
 
@@ -806,6 +822,28 @@ find_instance :: proc(envoy: ^Envoy, actor_id: string, generation: Maybe(u32)) -
 	return instance
 }
 
+// Acks a command batch as soon as it is processed, with the highest index per actor generation,
+// as RivetKit's envoy does. The engine stops replaying acked commands on reconnect, and a 3.1.2
+// engine waits for a start's ack before it delivers a stop for that generation.
+@(private)
+ack_commands :: proc(conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) {
+	if len(commands) == 0 {
+		return
+	}
+	highest := make([dynamic]protocol.Actor_Checkpoint, 0, len(commands), context.temp_allocator)
+	outer: for command in commands {
+		checkpoint := command.checkpoint
+		for &seen in highest {
+			if seen.actor_id == checkpoint.actor_id && seen.generation == checkpoint.generation {
+				seen.index = max(seen.index, checkpoint.index)
+				continue outer
+			}
+		}
+		append(&highest, checkpoint)
+	}
+	write_message(conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
+}
+
 @(private)
 handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 	checkpoint := command.checkpoint
@@ -842,6 +880,12 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 		}
 		if !instance.stop_received {
 			instance.stop_received = true
+			if instance.migrating {
+				// RivetKit 3.1.2: a stop during onMigrate aborts the start. The hook sees
+				// `aborted(ctx)`, and start_instance abandons the start once it returns.
+				instance.startup_stop = value.reason
+				signal_abort(instance)
+			}
 			kind := Stop_Kind.Sleep
 			if value.reason == .Stop_Intent || value.reason == .Destroy {
 				kind = .Destroy
@@ -1101,6 +1145,9 @@ request_sleep_locked :: proc(instance: ^Instance) {
 }
 
 @(private)
+DRAIN_SWEEP_GRACE_MS :: 5_000
+
+@(private)
 run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	now := now_ms()
 	next_ms = now + MAX_POLL_MS
@@ -1108,13 +1155,28 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	sync.mutex_lock(&envoy.mutex)
 	defer sync.mutex_unlock(&envoy.mutex)
 
+	// A stopping node waits for the engine to stop its actors over the advertised drain period
+	// (protocol v10), so a rolling deploy does not wake them all elsewhere at once. Shortly after
+	// the period, a sweep asks any actor the engine has not stopped to sleep. Without metadata
+	// nothing drives the drain, so the sweep runs at once.
 	if draining && !envoy.stopping_sent {
 		envoy.stopping_sent = true
 		if envoy.drain_deadline == 0 {
-			envoy.drain_deadline = now + envoy.metadata.actor_stop_threshold
-			log.info("rivet: draining")
+			stop_threshold := max(envoy.metadata.actor_stop_threshold, 1)
+			period, sweep_grace: i64
+			if envoy.has_metadata {
+				period = max(envoy.metadata.envoy_drain_period, 0)
+				sweep_grace = min(DRAIN_SWEEP_GRACE_MS, stop_threshold / 2)
+			}
+			envoy.drain_sweep_at = now + period + sweep_grace
+			envoy.drain_deadline = now + period + stop_threshold
+			log.infof("rivet: draining (engine drain period %d ms)", period)
 		}
 		enqueue_locked(envoy, protocol.To_Rivet_Stopping{})
+	}
+	sweeping := draining && now >= envoy.drain_sweep_at
+	if draining && !sweeping {
+		next_ms = min(next_ms, envoy.drain_sweep_at)
 	}
 
 	for _, instance in envoy.instances {
@@ -1151,7 +1213,7 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 					next_ms = min(next_ms, instance.alarm_at)
 				}
 			}
-			if draining {
+			if sweeping {
 				request_sleep_locked(instance)
 				continue
 			}

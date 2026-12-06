@@ -1,6 +1,6 @@
 # rivet
 
-[Rivet](https://rivet.dev) actors in [Odin](https://odin-lang.org): a port of RivetKit 3.1.1 that keeps the modern feature set. It speaks to `rivetdev/engine` 3.1.1 over the envoy protocol (v9).
+[Rivet](https://rivet.dev) actors in [Odin](https://odin-lang.org): a port of RivetKit 3.1.2 that keeps the modern feature set. It speaks to `rivetdev/engine` 3.1.2 or newer over the envoy protocol (v11).
 
 - An envoy runtime with a serialized mailbox per actor, every lifecycle hook, sleep and grace.
 - SQLite through the envoy, and in-memory vars. No state, KV, queues or connection state.
@@ -94,12 +94,16 @@ count, err := rivet.call(handle, counter.increment, {amount = 1})
 
 ```console
 $ opm test .             # and protocol, cron, workflow
-$ scripts/engine.sh      # rivetdev/engine 3.1.1 on :6420, admin token "dev"
+$ scripts/engine.sh      # rivetdev/engine 3.1.2 on :6420, admin token "dev"
 $ opm build e2e -out:sdk-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./sdk-probe
 $ opm build workflow/e2e -out:wf-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./wf-probe
 ```
 
-The probes host their own actors and check them live against the engine: 44 checks for the SDK, and a workflow run through a long sleep, an alarm and a replay.
+The probes host their own actors and check them live against the engine: 44 checks for the SDK, and a workflow run through a long sleep, an alarm and a replay. `scripts/wake-failures.sh` then reads the engine's metrics and fails on any actor wake failure, which is how a missing alarm ack shows up (start the engine with `RIVET_ALARM_ACK_TIMEOUT_MS=5000` so it shows up quickly). `RIVET_PROBE_SCENARIO=slow-migrate ./sdk-probe` instead holds an actor in onMigrate until the engine gives up on its start, against an engine started with short thresholds:
+
+```
+$ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh
+```
 
 opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
 
