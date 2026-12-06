@@ -113,7 +113,7 @@ The probes host their own actors and check them live against the engine: 46 chec
 $ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh
 ```
 
-opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`. This branch follows odinlibs' `async` branch until that is released.
+opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
 
 Releasing: tag `vX.Y.Z` and push the tag.
 
