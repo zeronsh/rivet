@@ -44,6 +44,7 @@ Transport_Error :: enum {
 	Disconnected,
 	Failed,
 	Closed,
+	Cancelled, // the calling task was cancelled
 }
 
 Codec_Error :: enum {

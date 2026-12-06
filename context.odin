@@ -4,10 +4,10 @@ import "base:runtime"
 import "core:log"
 import "core:mem/virtual"
 import "core:sync"
-import "core:thread"
 import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Context :: struct {
 	actor_id:   string,
@@ -105,8 +105,8 @@ after :: proc(ctx: ^Context, delay: time.Duration, task: proc(ctx: ^Context, var
 	closure := new_clone(Closure{task = task, data = data}, runtime.heap_allocator())
 	instance := ctx.instance
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	instance.next_timer += 1
 	id := Timer(instance.next_timer)
 	append(&instance.timers, Timer_Entry{id = id, due_ms = now_ms() + i64(time.duration_milliseconds(delay)), call = {vars_type = typeid_of(Vars), invoke = invoke, release = release, closure = closure}})
@@ -116,8 +116,8 @@ after :: proc(ctx: ^Context, delay: time.Duration, task: proc(ctx: ^Context, var
 
 cancel_timer :: proc(ctx: ^Context, timer: Timer) -> bool {
 	instance := ctx.instance
-	sync.mutex_lock(&instance.envoy.mutex)
-	defer sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
+	defer async.mutex_unlock(&instance.envoy.mutex)
 	for entry, index in instance.timers {
 		if entry.id == timer {
 			entry.call.release(entry.call.closure)
@@ -150,26 +150,20 @@ task_aborted :: proc(task: ^Task) -> bool {
 	return sync.atomic_load(&task.ctx.instance.abort)
 }
 
+// Waits for `duration`, unless the actor is aborted first (false). The task is cancelled by an abort, so any other
+// call of async's in it, a fetch or a channel's, ends at once too.
 task_wait :: proc(task: ^Task, duration: time.Duration) -> (completed: bool) {
-	instance := task.ctx.instance
-	deadline := time.time_add(time.now(), duration)
-	sync.mutex_lock(&instance.abort_mutex)
-	defer sync.mutex_unlock(&instance.abort_mutex)
-	for !sync.atomic_load(&instance.abort) {
-		remaining := time.diff(time.now(), deadline)
-		if remaining <= 0 {
-			return true
-		}
-		sync.cond_wait_with_timeout(&instance.abort_cond, &instance.abort_mutex, remaining)
+	if sync.atomic_load(&task.ctx.instance.abort) {
+		return false
 	}
-	return false
+	return async.sleep(duration) == nil
 }
 
 sleep :: proc(ctx: ^Context) {
 	instance := ctx.instance
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	if instance.phase != .Running || instance.sleep_requested {
 		return
 	}
@@ -181,8 +175,8 @@ sleep :: proc(ctx: ^Context) {
 destroy_actor :: proc(ctx: ^Context) {
 	instance := ctx.instance
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	if instance.phase > .Grace || instance.destroy_requested {
 		return
 	}
@@ -214,13 +208,13 @@ Timer_Entry :: struct {
 @(private)
 post_closure :: proc(target: Ref, call: Closure_Call) -> bool {
 	envoy := target.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	instance, found := envoy.live[target.serial]
 	accepted := found && instance.phase <= .Grace && instance.definition.vars_type == call.vars_type
 	if accepted {
 		push_job(instance, Closure_Job{call = call})
 	}
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	if !accepted {
 		if found && instance.definition.vars_type != call.vars_type {
 			log.errorf("rivet: post to %s used the wrong vars type", instance.ctx.name)
@@ -232,8 +226,8 @@ post_closure :: proc(target: Ref, call: Closure_Call) -> bool {
 
 @(private)
 begin_task :: proc(instance: ^Instance, kind: Task_Kind) -> bool {
-	sync.mutex_lock(&instance.envoy.mutex)
-	defer sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
+	defer async.mutex_unlock(&instance.envoy.mutex)
 	if instance.phase > .Grace {
 		return false
 	}
@@ -250,7 +244,7 @@ begin_task :: proc(instance: ^Instance, kind: Task_Kind) -> bool {
 @(private)
 end_task :: proc(instance: ^Instance, kind: Task_Kind) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	instance.tasks -= 1
 	switch kind {
 	case .Keep_Awake:
@@ -259,7 +253,7 @@ end_task :: proc(instance: ^Instance, kind: Task_Kind) {
 		instance.wait_until -= 1
 	}
 	sync.atomic_store(&instance.last_active_ms, now_ms())
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -269,15 +263,13 @@ Task_Start :: struct {
 	kind:     Task_Kind,
 	invoke:   proc(task: ^Task, closure: rawptr),
 	closure:  rawptr,
-	logger:   log.Logger,
+	id:       u64, // in instance.background
 }
 
 @(private)
 start_task_thread :: proc(instance: ^Instance, kind: Task_Kind, invoke: proc(task: ^Task, closure: rawptr), closure: rawptr) {
-	start := new_clone(Task_Start{instance = instance, kind = kind, invoke = invoke, closure = closure, logger = context.logger}, runtime.heap_allocator())
-	spawn_task(start, proc(worker: ^thread.Thread) {
-		start := (^Task_Start)(worker.data)
-		context.logger = start.logger
+	start := new_clone(Task_Start{instance = instance, kind = kind, invoke = invoke, closure = closure}, runtime.heap_allocator())
+	start_background(start, proc(start: ^Task_Start) {
 		task := Task {
 			ctx  = start.instance.ctx,
 			ref  = {envoy = start.instance.envoy, serial = start.instance.serial},
@@ -285,38 +277,43 @@ start_task_thread :: proc(instance: ^Instance, kind: Task_Kind, invoke: proc(tas
 		}
 		start.invoke(&task, start.closure)
 		free(start.closure, runtime.heap_allocator())
+		end_background(start)
 		end_task(start.instance, start.kind)
 		free(start, runtime.heap_allocator())
-		free_all(context.temp_allocator)
 	})
 }
 
+// Starts an actor's background task (one it spawned, or its run handler) as a task of the runtime, not of whatever
+// started it: an action's deadline must not end it. It is registered under the envoy's lock before it can end, so
+// that an abort finds every one to cancel; started after an abort, it is cancelled at once.
 @(private)
-spawn_task :: proc(start: ^Task_Start, body: proc(worker: ^thread.Thread)) {
-	context.allocator = runtime.heap_allocator()
-	worker := thread.create(body)
-	worker.data = start
-	thread.start(worker)
-	sync.mutex_lock(&detached.mutex)
-	defer sync.mutex_unlock(&detached.mutex)
-	kept := 0
-	for finished in detached.threads {
-		if thread.is_done(finished) {
-			thread.join(finished)
-			thread.destroy(finished)
-		} else {
-			detached.threads[kept] = finished
-			kept += 1
-		}
+start_background :: proc(start: ^Task_Start, body: proc(start: ^Task_Start)) {
+	instance := start.instance
+	envoy := instance.envoy
+	async.mutex_lock(&envoy.mutex)
+	instance.next_background += 1
+	start.id = instance.next_background
+	handle := async.go_root(body, start)
+	if handle == {} {
+		async.mutex_unlock(&envoy.mutex)
+		log.errorf("rivet: %s %s: no runtime to start a task on", instance.ctx.name, instance.ctx.actor_id)
+		body(start) // in place, rather than lost: its end is counted as any other's
+		return
 	}
-	resize(&detached.threads, kept)
-	append(&detached.threads, worker)
+	instance.background[start.id] = handle
+	if sync.atomic_load(&instance.abort) {
+		async.cancel(handle)
+	}
+	async.mutex_unlock(&envoy.mutex)
+	async.detach(handle) // freed when it ends: nothing awaits it
 }
 
 @(private)
-detached: struct {
-	mutex:   sync.Mutex,
-	threads: [dynamic]^thread.Thread,
+end_background :: proc(start: ^Task_Start) {
+	envoy := start.instance.envoy
+	async.mutex_lock(&envoy.mutex)
+	delete_key(&start.instance.background, start.id)
+	async.mutex_unlock(&envoy.mutex)
 }
 
 @(private)
@@ -325,48 +322,41 @@ start_run_handler :: proc(instance: ^Instance) {
 	if run == nil {
 		return
 	}
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	if instance.run_active {
-		sync.mutex_unlock(&instance.envoy.mutex)
+		async.mutex_unlock(&instance.envoy.mutex)
 		return
 	}
 	instance.tasks += 1
 	instance.run_active = true
-	sync.mutex_unlock(&instance.envoy.mutex)
-	invoke :: proc(task: ^Task, closure: rawptr) {
-		instance := task.ctx.instance
-		instance.definition.hooks.run(task)
-		envoy := instance.envoy
-		sync.mutex_lock(&envoy.mutex)
-		instance.run_active = false
-		sync.mutex_unlock(&envoy.mutex)
-	}
-	start := new_clone(Task_Start{instance = instance, kind = .Wait_Until, invoke = invoke, closure = nil, logger = context.logger}, runtime.heap_allocator())
-	spawn_task(start, proc(worker: ^thread.Thread) {
-		start := (^Task_Start)(worker.data)
-		context.logger = start.logger
+	async.mutex_unlock(&instance.envoy.mutex)
+	start := new_clone(Task_Start{instance = instance, kind = .Wait_Until}, runtime.heap_allocator())
+	start_background(start, proc(start: ^Task_Start) {
 		instance := start.instance
 		task := Task {
 			ctx  = instance.ctx,
 			ref  = {envoy = instance.envoy, serial = instance.serial},
 			kind = .Wait_Until,
 		}
-		start.invoke(&task, nil)
+		instance.definition.hooks.run(&task)
+		end_background(start)
 		envoy := instance.envoy
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
+		instance.run_active = false
 		instance.tasks -= 1
 		sync.atomic_store(&instance.last_active_ms, now_ms())
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		wake(envoy)
 		free(start, runtime.heap_allocator())
-		free_all(context.temp_allocator)
 	})
 }
 
+// Aborts an actor: aborted(ctx) says so from now on, and its background tasks are cancelled. Called with the envoy's
+// lock held.
 @(private)
 signal_abort :: proc(instance: ^Instance) {
-	sync.mutex_lock(&instance.abort_mutex)
 	sync.atomic_store(&instance.abort, true)
-	sync.cond_broadcast(&instance.abort_cond)
-	sync.mutex_unlock(&instance.abort_mutex)
+	for _, handle in instance.background {
+		async.cancel(handle)
+	}
 }

@@ -8,11 +8,11 @@ import "core:log"
 import "core:net"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/bare"
 import "pkg:github.com/zeronsh/odinlibs/websocket"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 CONN_OPEN_TIMEOUT_MS :: 20_000
 CONN_RETRY_MIN_MS :: 250
@@ -84,8 +84,8 @@ off :: proc(conn: ^Actor_Conn($Tag, $Input, $Params), subscription: Subscription
 }
 
 conn_status :: proc(conn: ^Actor_Conn($Tag, $Input, $Params)) -> Conn_Status {
-	sync.mutex_lock(&conn.session.mutex)
-	defer sync.mutex_unlock(&conn.session.mutex)
+	async.mutex_lock(&conn.session.mutex)
+	defer async.mutex_unlock(&conn.session.mutex)
 	return conn.session.status
 }
 
@@ -105,12 +105,13 @@ Conn_Session :: struct {
 	options:          Conn_Options,
 	url:              string,
 	protocols:        []string,
-	mutex:            sync.Mutex,
-	callers_done:     sync.Cond,
-	wake:             [2]posix.FD,
-	piped:            bool,
-	worker:           ^thread.Thread,
-	worker_id:        int,
+	mutex:            async.Mutex,
+	callers_done:     async.Cond,
+	waiter:           Session_Wait,
+	waiter_made:      bool,
+	worker:           async.Task(async.Nothing), // the session's task, of the runtime
+	worker_thread:    ^thread.Thread, // or, off a runtime, its thread
+	worker_id:        uintptr, // its async.caller_id
 	status:           Conn_Status,
 	disposed:         bool,
 	callers:          int,
@@ -127,7 +128,7 @@ Conn_Session :: struct {
 
 @(private)
 Conn_Call :: struct {
-	done:     sync.Sema,
+	done:     async.Sema,
 	output:   []byte,
 	err:      Error,
 	finished: bool,
@@ -214,19 +215,24 @@ session_open :: proc(session: ^Conn_Session, url: string, params: string, client
 	session.outbox = make([dynamic][]byte, allocator)
 	session.listeners = make([dynamic]Conn_Listener, allocator)
 	session.retired = make([dynamic]Conn_Listener, allocator)
-	if posix.pipe(&session.wake) != .OK {
+	if !session_wait_init(&session.waiter) {
 		session_release(session)
 		return false
 	}
-	session.piped = true
-	posix.fcntl(session.wake[0], .SETFL, posix.O_NONBLOCK)
-	posix.fcntl(session.wake[1], .SETFL, posix.O_NONBLOCK)
+	session.waiter_made = true
 	session.status = .Connecting
 	context.allocator = allocator
-	session.worker = thread.create_and_start_with_poly_data(session, session_worker)
-	if session.worker == nil {
-		session_release(session)
-		return false
+	// A task of the runtime's, not of the caller, which may end first; off a runtime, a thread of its own.
+	session.worker = async.go_root(session_worker, session)
+	if session.worker == {} {
+		session.worker_thread = thread.create_and_start_with_poly_data(session, proc(session: ^Conn_Session) {
+			session_worker(session)
+			async.thread_end()
+		})
+		if session.worker_thread == nil {
+			session_release(session)
+			return false
+		}
 	}
 	return true
 }
@@ -259,9 +265,8 @@ session_release :: proc(session: ^Conn_Session) {
 	if open, failed := session.open_error.?; failed {
 		free_remote(open, allocator)
 	}
-	if session.piped {
-		posix.close(session.wake[0])
-		posix.close(session.wake[1])
+	if session.waiter_made {
+		session_wait_destroy(&session.waiter)
 	}
 }
 
@@ -275,58 +280,65 @@ release_listener :: proc(listener: Conn_Listener, allocator: runtime.Allocator) 
 
 @(private)
 session_dispose :: proc(session: ^Conn_Session) {
-	assert(sync.atomic_load(&session.worker_id) != sync.current_thread_id(), "rivet: dispose cannot run inside a connection handler")
-	sync.mutex_lock(&session.mutex)
+	assert(sync.atomic_load(&session.worker_id) != async.caller_id(), "rivet: dispose cannot run inside a connection handler")
+	async.mutex_lock(&session.mutex)
 	session.disposed = true
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	wake_session(session)
-	thread.destroy(session.worker)
-	sync.mutex_lock(&session.mutex)
+	if session.worker_thread != nil {
+		thread.destroy(session.worker_thread) // joins it
+	} else {
+		async.shield() // what it uses is freed below: it is waited for, whatever happens to the caller
+		async.await(session.worker)
+	}
+	async.mutex_lock(&session.mutex)
 	for _, call in session.pending {
 		call.err = Transport_Error.Closed
 		call.finished = true
-		sync.sema_post(&call.done)
+		async.sema_post(&call.done)
 	}
 	clear(&session.pending)
-	for session.callers > 0 {
-		sync.cond_wait(&session.callers_done, &session.mutex)
+	{
+		async.shield() // the callers use the session until they are gone: it is freed after
+		for session.callers > 0 {
+			async.cond_wait(&session.callers_done, &session.mutex)
+		}
 	}
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	session_release(session)
 }
 
 @(private)
 wake_session :: proc(session: ^Conn_Session) {
-	byte_value := u8(1)
-	posix.write(session.wake[1], &byte_value, 1)
+	session_wake(&session.waiter)
 }
 
 @(private)
 session_disposed :: proc(session: ^Conn_Session) -> bool {
-	sync.mutex_lock(&session.mutex)
-	defer sync.mutex_unlock(&session.mutex)
+	async.mutex_lock(&session.mutex)
+	defer async.mutex_unlock(&session.mutex)
 	return session.disposed
 }
 
 @(private)
 session_call :: proc(session: ^Conn_Session, name: string, args: []byte, allocator: runtime.Allocator) -> (output: []byte, err: Error) {
-	if sync.atomic_load(&session.worker_id) == sync.current_thread_id() {
+	if sync.atomic_load(&session.worker_id) == async.caller_id() {
 		return nil, Transport_Error.Failed
 	}
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	if session.disposed {
-		sync.mutex_unlock(&session.mutex)
+		async.mutex_unlock(&session.mutex)
 		return nil, Transport_Error.Closed
 	}
 	if open, failed := session.open_error.?; failed {
-		sync.mutex_unlock(&session.mutex)
+		async.mutex_unlock(&session.mutex)
 		return nil, clone_remote(open, allocator)
 	}
 	id := session.next_action_id
 	session.next_action_id += 1
 	frame, frame_err := encode_action_request_frame(session.encoding, id, name, args, session.allocator)
 	if frame_err != nil {
-		sync.mutex_unlock(&session.mutex)
+		async.mutex_unlock(&session.mutex)
 		return nil, frame_err
 	}
 	call := new(Conn_Call, session.allocator)
@@ -338,16 +350,12 @@ session_call :: proc(session: ^Conn_Session, name: string, args: []byte, allocat
 		append(&session.queue, Conn_Queued{id = id, frame = frame})
 	}
 	session.callers += 1
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	wake_session(session)
 
-	if session.timeout_ms > 0 {
-		sync.sema_wait_with_timeout(&call.done, time.Duration(session.timeout_ms) * time.Millisecond)
-	} else {
-		sync.sema_wait(&call.done)
-	}
+	why := sema_wait_for(&call.done, time.Duration(session.timeout_ms) * time.Millisecond)
 
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	if !call.finished {
 		delete_key(&session.pending, id)
 		for queued, index in session.queue {
@@ -357,13 +365,13 @@ session_call :: proc(session: ^Conn_Session, name: string, args: []byte, allocat
 				break
 			}
 		}
-		call.err = Transport_Error.Timed_Out
+		call.err = transport_error_of(why)
 	}
 	session.callers -= 1
 	if session.callers == 0 {
-		sync.cond_broadcast(&session.callers_done)
+		async.cond_broadcast(&session.callers_done)
 	}
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 
 	if call.err != nil {
 		err = clone_error(call.err, allocator)
@@ -375,13 +383,13 @@ session_call :: proc(session: ^Conn_Session, name: string, args: []byte, allocat
 
 @(private)
 session_on :: proc(session: ^Conn_Session, name: string, invoke: proc(listener: ^Conn_Listener, args: []byte), handler: rawptr, data: rawptr) -> Subscription {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	session.next_listener_id += 1
 	id := session.next_listener_id
 	first := !has_listener(session, name)
 	append(&session.listeners, Conn_Listener{id = id, name = strings.clone(name, session.allocator), invoke = invoke, handler = handler, data = data})
 	sent := first && enqueue_subscription_locked(session, name, true)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	if sent {
 		wake_session(session)
 	}
@@ -390,7 +398,7 @@ session_on :: proc(session: ^Conn_Session, name: string, invoke: proc(listener: 
 
 @(private)
 session_off :: proc(session: ^Conn_Session, subscription: Subscription) {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	sent := false
 	for listener, index in session.listeners {
 		if listener.id != u64(subscription) {
@@ -407,7 +415,7 @@ session_off :: proc(session: ^Conn_Session, subscription: Subscription) {
 		}
 		break
 	}
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	if sent {
 		wake_session(session)
 	}
@@ -436,7 +444,7 @@ enqueue_subscription_locked :: proc(session: ^Conn_Session, name: string, subscr
 session_worker :: proc(session: ^Conn_Session) {
 	context.allocator = session.allocator
 	context.logger = session.logger
-	sync.atomic_store(&session.worker_id, sync.current_thread_id())
+	sync.atomic_store(&session.worker_id, async.caller_id())
 	session_run(session)
 	free_all(context.temp_allocator)
 	set_status(session, .Idle)
@@ -458,9 +466,9 @@ session_run :: proc(session: ^Conn_Session) {
 				return
 			case .Lost:
 				if is_terminal_close(fault) {
-					sync.mutex_lock(&session.mutex)
+					async.mutex_lock(&session.mutex)
 					session.open_error = clone_remote(fault.remote, session.allocator)
-					sync.mutex_unlock(&session.mutex)
+					async.mutex_unlock(&session.mutex)
 					set_status(session, .Idle)
 					return
 				}
@@ -494,10 +502,12 @@ run_attempt :: proc(session: ^Conn_Session) -> (fault: Conn_Fault, end: Attempt_
 		return socket_ended(session, 1006, "", false, false)
 	}
 	connected := false
+	watching := false // the session's waiter watches this socket: stopped before it is closed
 	for {
 		for {
 			message, found, next_err := websocket.next(socket)
 			if next_err != nil {
+				stop_watching(session, &watching)
 				websocket.destroy(socket)
 				return socket_ended(session, 1006, "", false, connected)
 			}
@@ -507,6 +517,7 @@ run_attempt :: proc(session: ^Conn_Session) -> (fault: Conn_Fault, end: Attempt_
 			if message.opcode == .Close {
 				code, reason := websocket.close_code(message)
 				reason = strings.clone(reason, context.temp_allocator)
+				stop_watching(session, &watching)
 				websocket.destroy(socket)
 				return socket_ended(session, code, reason, true, connected)
 			}
@@ -516,31 +527,40 @@ run_attempt :: proc(session: ^Conn_Session) -> (fault: Conn_Fault, end: Attempt_
 			case .Opened:
 				connected = true
 			case .Failed:
+				stop_watching(session, &watching)
 				websocket.close(socket, 1000, "Connection opening failed")
 				return step_fault, .Failed
 			}
 		}
 		if !connected && now_ms() >= deadline {
+			stop_watching(session, &watching)
 			websocket.close(socket, 1000, "Connect timeout")
 			message := fmt.tprintf("Connection did not open within %d ms", CONN_OPEN_TIMEOUT_MS)
 			return {remote = {group = "client", code = "connection_open_timeout", message = message}}, .Failed
 		}
 		if !flush_conn_outbox(session, socket) {
+			stop_watching(session, &watching)
 			websocket.destroy(socket)
 			return socket_ended(session, 1006, "", false, connected)
 		}
 		free_all(context.temp_allocator)
 		timeout_ms := -1 if connected else int(max(deadline - now_ms(), 0))
-		descriptors := [2]posix.pollfd{{fd = socket.socket, events = {.IN}}, {fd = session.wake[0], events = {.IN}}}
-		posix.poll(raw_data(descriptors[:]), 2, i32(timeout_ms))
-		if .IN in descriptors[1].revents {
-			drain_pipe(session.wake[0])
+		if !watching {
+			if !session_wait_attach(&session.waiter, socket.socket) {
+				stop_watching(session, &watching)
+				websocket.destroy(socket)
+				return socket_ended(session, 1006, "", false, connected)
+			}
+			watching = true
 		}
+		result := session_wait(&session.waiter, timeout_ms)
 		if session_disposed(session) {
+			stop_watching(session, &watching)
 			websocket.close(socket, 1000, "Disposed")
 			return {}, .Disposed
 		}
-		if descriptors[0].revents != {} && websocket.fill(socket) != nil {
+		if result == .Failed || (result == .Readable && websocket.fill(socket) != nil) {
+			stop_watching(session, &watching)
 			websocket.destroy(socket)
 			return socket_ended(session, 1006, "", false, connected)
 		}
@@ -548,14 +568,22 @@ run_attempt :: proc(session: ^Conn_Session) -> (fault: Conn_Fault, end: Attempt_
 }
 
 @(private)
+stop_watching :: proc(session: ^Conn_Session, watching: ^bool) {
+	if watching^ {
+		session_wait_detach(&session.waiter)
+		watching^ = false
+	}
+}
+
+@(private)
 socket_ended :: proc(session: ^Conn_Session, code: u16, reason: string, clean: bool, was_connected: bool) -> (fault: Conn_Fault, end: Attempt_End) {
 	fault = close_fault(code, reason, clean, was_connected)
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	for frame in session.outbox {
 		delete(frame, session.allocator)
 	}
 	clear(&session.outbox)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	set_status(session, .Disconnected)
 	if !was_connected && !fault.plain && stale_reconnect(session, fault.remote) {
 		return fault, .Failed
@@ -601,7 +629,7 @@ handle_conn_frame :: proc(session: ^Conn_Session, data: []byte, connected: bool)
 
 @(private)
 session_opened :: proc(session: ^Conn_Session) {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	previous := session.status
 	session.status = .Connected
 	for listener, index in session.listeners {
@@ -620,14 +648,14 @@ session_opened :: proc(session: ^Conn_Session) {
 		append(&session.outbox, queued.frame)
 	}
 	clear(&session.queue)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	notify_status(session, previous, .Connected)
 }
 
 @(private)
 complete_call :: proc(session: ^Conn_Session, id: u64, output: []byte, err: Maybe(Remote_Error)) {
-	sync.mutex_lock(&session.mutex)
-	defer sync.mutex_unlock(&session.mutex)
+	async.mutex_lock(&session.mutex)
+	defer async.mutex_unlock(&session.mutex)
 	call, found := session.pending[id]
 	if !found {
 		log.warnf("rivet: no action in flight for id %d", id)
@@ -640,17 +668,17 @@ complete_call :: proc(session: ^Conn_Session, id: u64, output: []byte, err: Mayb
 		call.output = slice_clone(output, session.allocator)
 	}
 	call.finished = true
-	sync.sema_post(&call.done)
+	async.sema_post(&call.done)
 }
 
 @(private)
 reject_pending :: proc(session: ^Conn_Session, fault: Conn_Fault) {
-	sync.mutex_lock(&session.mutex)
-	defer sync.mutex_unlock(&session.mutex)
+	async.mutex_lock(&session.mutex)
+	defer async.mutex_unlock(&session.mutex)
 	for _, call in session.pending {
 		call.err = fault_error(fault, session.allocator)
 		call.finished = true
-		sync.sema_post(&call.done)
+		async.sema_post(&call.done)
 	}
 	clear(&session.pending)
 	for queued in session.queue {
@@ -672,7 +700,7 @@ dispatch_error :: proc(session: ^Conn_Session, fault: ^Conn_Fault) {
 
 @(private)
 dispatch_event :: proc(session: ^Conn_Session, name: string, args: []byte) {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	snapshot := make([dynamic]Conn_Listener, 0, 4, context.temp_allocator)
 	for listener in session.listeners {
 		if listener.name == name {
@@ -680,20 +708,20 @@ dispatch_event :: proc(session: ^Conn_Session, name: string, args: []byte) {
 		}
 	}
 	session.dispatching = len(snapshot) > 0
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	if len(snapshot) == 0 {
 		return
 	}
 	for &listener in snapshot {
 		listener.invoke(&listener, args)
 	}
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	session.dispatching = false
 	for listener in session.retired {
 		release_listener(listener, session.allocator)
 	}
 	clear(&session.retired)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 }
 
 @(private)
@@ -702,9 +730,9 @@ fail_terminally :: proc(session: ^Conn_Session, fault: ^Conn_Fault) {
 		message := strings.concatenate({"Failed to open connection: ", fault.remote.message}, context.temp_allocator)
 		fault^ = {remote = {group = "client", code = "connection_open_failed", message = message}}
 	}
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	session.open_error = clone_remote(fault.remote, session.allocator)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	reject_pending(session, fault^)
 	if !fault.dispatched {
 		dispatch_error(session, fault)
@@ -714,10 +742,10 @@ fail_terminally :: proc(session: ^Conn_Session, fault: ^Conn_Fault) {
 
 @(private)
 set_status :: proc(session: ^Conn_Session, status: Conn_Status) {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	previous := session.status
 	session.status = status
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	notify_status(session, previous, status)
 }
 
@@ -739,24 +767,23 @@ sleep_session :: proc(session: ^Conn_Session, delay_ms: int) -> bool {
 		if remaining <= 0 {
 			return true
 		}
-		descriptor := posix.pollfd{fd = session.wake[0], events = {.IN}}
-		posix.poll(&descriptor, 1, i32(remaining))
-		if .IN in descriptor.revents {
-			drain_pipe(session.wake[0])
+		async.timeout(time.Duration(remaining) * time.Millisecond)
+		if _, err := async.chan_recv(session.waiter.wakes); err == .Cancelled {
+			return false
 		}
 	}
 }
 
 @(private)
 flush_conn_outbox :: proc(session: ^Conn_Session, socket: ^websocket.Conn) -> bool {
-	sync.mutex_lock(&session.mutex)
+	async.mutex_lock(&session.mutex)
 	if len(session.outbox) == 0 {
-		sync.mutex_unlock(&session.mutex)
+		async.mutex_unlock(&session.mutex)
 		return true
 	}
 	frames := session.outbox
 	session.outbox = make([dynamic][]byte, 0, len(frames), session.allocator)
-	sync.mutex_unlock(&session.mutex)
+	async.mutex_unlock(&session.mutex)
 	defer delete(frames)
 	opcode: websocket.Opcode = .Text if session.encoding == .Json else .Binary
 	ok := true

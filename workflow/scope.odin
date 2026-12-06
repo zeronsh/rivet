@@ -3,7 +3,7 @@ package workflow
 import "base:runtime"
 import "core:fmt"
 import "core:mem/virtual"
-import "core:sync"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 @(private)
 begin_entry :: proc(wf: ^Workflow) -> Error {
@@ -93,7 +93,7 @@ mark_finished_iterations :: proc(runner: ^Runner, loop_location: []Path_Segment,
 @(private)
 validate_complete :: proc(wf: ^Workflow) -> Error {
 	runner := wf.runner
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	for key in runner.store.entries {
 		if key_under(key, wf.key) && key not_in runner.visited {
 			return diverged("Entry \"%s\" exists in history but was not visited. Workflow code may have changed. Use workflow.removed() to handle migrations.", key)

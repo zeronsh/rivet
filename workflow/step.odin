@@ -2,9 +2,9 @@ package workflow
 
 import "core:fmt"
 import "core:mem"
-import "core:sync"
 import "core:time"
 import rivet ".."
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Step_Options :: struct {
 	max_retries:        Maybe(int),
@@ -142,7 +142,7 @@ plan_step :: proc(wf: ^Workflow, name: string, limits: Step_Limits, rollback: ^R
 	defer if value, has_event := event.?; has_event {
 		notify(runner, value)
 	}
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	plan.limits = limits
 	location, key := locate(wf, name)
 	existing := store.entries[key]
@@ -230,7 +230,7 @@ plan_step :: proc(wf: ^Workflow, name: string, limits: Step_Limits, rollback: ^R
 record_step_success :: proc(wf: ^Workflow, plan: ^Step_Plan, output: Maybe([]byte)) -> Error {
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	entry := plan.entry
 	record := &entry.kind.(Step_Record)
 	set_maybe_bytes(&record.output, output, store.allocator)
@@ -255,7 +255,7 @@ record_step_failure :: proc(wf: ^Workflow, name: string, plan: ^Step_Plan, timed
 	defer if value, has_event := event.?; has_event {
 		notify(runner, value)
 	}
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	entry := plan.entry
 	info: Error_Info
 	if timed_out {

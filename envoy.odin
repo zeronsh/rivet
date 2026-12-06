@@ -19,6 +19,7 @@ import "pkg:github.com/zeronsh/odinlibs/bare"
 import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
 import "pkg:github.com/zeronsh/odinlibs/websocket"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 REQUEST_TIMEOUT :: 30 * time.Second
 MAX_POLL_MS :: 1000
@@ -34,7 +35,7 @@ Config :: struct {
 	pool:      string,
 	region:    string,
 	version:   u32,
-	workers:   int,
+	workers:   int, // unused: every actor's jobs run as async tasks, as many at once as there are actors
 }
 
 config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: bool) {
@@ -56,7 +57,17 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 	return config, true
 }
 
+// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained. Every actor's jobs
+// and tasks run as async tasks: called off a task, it starts a runtime for them (async.run), and returns once
+// everything in it has ended.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
+	if !async.in_task() {
+		result, err := async.run(serve, registry, config)
+		if err != nil {
+			return Transport_Error.Failed
+		}
+		return result
+	}
 	heap := runtime.heap_allocator()
 	envoy := new(Envoy, heap)
 	defer free(envoy, heap)
@@ -72,7 +83,6 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	envoy.streams = make(map[Tunnel_Key]^Response_Stream, heap)
 	envoy.outbox = make([dynamic][]byte, 0, 16, heap)
 	envoy.retired = make([dynamic]^Instance, heap)
-	envoy.workers.threads = make([dynamic]^thread.Thread, heap)
 	defer {
 		delete(envoy.instances)
 		delete(envoy.live)
@@ -83,17 +93,61 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		delete(envoy.outbox)
 		delete(envoy.retired)
 	}
-	if posix.pipe(&envoy.wake) != .OK {
+	if !session_wait_init(&envoy.waiter) {
 		return .Failed
 	}
-	posix.fcntl(envoy.wake[0], .SETFL, posix.O_NONBLOCK)
-	posix.fcntl(envoy.wake[1], .SETFL, posix.O_NONBLOCK)
+	defer session_wait_destroy(&envoy.waiter)
+	if posix.pipe(&envoy.signals) != .OK {
+		return .Failed
+	}
+	defer {
+		posix.close(envoy.signals[0])
+		posix.close(envoy.signals[1])
+	}
+	posix.fcntl(envoy.signals[0], .SETFL, posix.O_NONBLOCK)
+	posix.fcntl(envoy.signals[1], .SETFL, posix.O_NONBLOCK)
 
 	active_envoy = envoy
 	posix.signal(.SIGTERM, on_terminate)
 	posix.signal(.SIGINT, on_terminate)
+	// The engine's connection is kept on a thread of its own, as is the watch on the signal pipe: never held up by a
+	// handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of that
+	// loop. The actors' jobs and tasks are started in this runtime.
+	envoy.runtime = async.this_runtime()
+	// The runtime is driven from that thread, which every wait in it may be ended by: none is a deadlock.
+	async.woken_by_thread()
+	signals := thread.create_and_start_with_poly_data(envoy, watch_signals, context)
+	session := thread.create_and_start_with_poly_data(envoy, proc(envoy: ^Envoy) {
+		async.use_runtime(envoy.runtime)
+		envoy.result = keep_session(envoy)
+		async.thread_end()
+		async.sema_post(&envoy.session_done)
+	}, context)
+	if signals == nil || session == nil {
+		sync.atomic_store(&envoy.finished, true)
+		stop_watching_signals(envoy, signals)
+		if session != nil {
+			async.shield()
+			async.sema_wait(&envoy.session_done)
+			thread.destroy(session)
+		}
+		return .Failed
+	}
+	if async.sema_wait(&envoy.session_done) != nil {
+		// The caller's task is cancelled: the envoy drains, as on SIGTERM, and is waited for.
+		sync.atomic_store(&envoy.draining, true)
+		wake(envoy)
+		async.shield()
+		async.sema_wait(&envoy.session_done)
+	}
+	thread.destroy(session) // joins it: it has posted already
+	stop_watching_signals(envoy, signals)
+	return envoy.result
+}
 
-	workers_start(envoy, max(config.workers, 1))
+// Connects to the engine and keeps the connection, reconnecting with a backoff, until the envoy has finished.
+@(private)
+keep_session :: proc(envoy: ^Envoy) -> Error {
 	attempt := 0
 	for !sync.atomic_load(&envoy.finished) {
 		if envoy.last_contact_ms > 0 && now_ms() - envoy.last_contact_ms > envoy.metadata.envoy_lost_threshold {
@@ -120,11 +174,35 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		}
 		backoff(&attempt, retry_after)
 	}
-	workers_stop(envoy)
+	free_all(context.temp_allocator)
 	if envoy.terminal {
 		return .Failed
 	}
 	return nil
+}
+
+// A signal handler can only write to a pipe: a thread waits on it, and wakes the session for it, until told to stop.
+@(private)
+watch_signals :: proc(envoy: ^Envoy) {
+	for !sync.atomic_load(&envoy.signals_stop) {
+		fds := [1]posix.pollfd{{fd = envoy.signals[0], events = {.IN}}}
+		if posix.poll(raw_data(fds[:]), 1, -1) < 0 && posix.errno() != .EINTR {
+			return
+		}
+		drain_pipe(envoy.signals[0])
+		wake(envoy)
+	}
+}
+
+@(private)
+stop_watching_signals :: proc(envoy: ^Envoy, watcher: ^thread.Thread) {
+	if watcher == nil {
+		return
+	}
+	sync.atomic_store(&envoy.signals_stop, true)
+	byte_value := u8(1)
+	posix.write(envoy.signals[1], &byte_value, 1)
+	thread.destroy(watcher) // joins it
 }
 
 @(private)
@@ -147,8 +225,13 @@ Envoy :: struct {
 	registry:        ^Registry,
 	config:          Config,
 	key:             string,
-	wake:            [2]posix.FD,
-	mutex:           sync.Mutex,
+	waiter:          Session_Wait, // the session's: the engine's socket, wakes, timers
+	signals:         [2]posix.FD, // a pipe, written to by the signal handler
+	signals_stop:    bool, // tells the thread watching the pipe to stop
+	runtime:         async.Runtime_Handle, // serve's: where the session thread starts the actors' jobs
+	session_done:    async.Sema, // posted by the session thread as it ends
+	result:          Error, // what the session thread ended with
+	mutex:           async.Mutex,
 	outbox:          [dynamic][]byte,
 	instances:       map[string]^Instance,
 	live:            map[u64]^Instance,
@@ -162,7 +245,6 @@ Envoy :: struct {
 	metadata:        protocol.Protocol_Metadata,
 	has_metadata:    bool,
 	last_contact_ms: i64,
-	workers:         Workers,
 	draining:        bool,
 	finished:        bool,
 	stopping_sent:   bool,
@@ -196,10 +278,10 @@ Instance :: struct {
 	stop_received:     bool,
 	migrating:         bool,
 	startup_stop:      Maybe(protocol.Stop_Actor_Reason),
-	mailbox_mutex:     sync.Mutex,
+	mailbox_mutex:     async.Mutex,
 	mailbox:           queue.Queue(Job),
 	scheduled:         bool,
-	mailbox_thread:    int,
+	mailbox_task:      uintptr, // the running job's async.caller_id
 	event_index:       i64,
 	unacked:           [dynamic]Pending_Event,
 	sleep_requested:   bool,
@@ -213,12 +295,13 @@ Instance :: struct {
 	wait_until:        int,
 	run_active:        bool,
 	abort:             bool,
-	abort_mutex:       sync.Mutex,
-	abort_cond:        sync.Cond,
+	background:        map[u64]async.Task(async.Nothing), // its background tasks, to cancel on abort
+	next_background:   u64,
+	job:               async.Task(async.Nothing), // the mailbox job running, to cancel when a start is stopped
 	conns:             [dynamic]^Conn,
 	conn_count:        int,
 	http_active:       int,
-	db_mutex:          sync.Recursive_Mutex,
+	db_mutex:          async.Recursive_Mutex,
 	transaction_depth: int,
 	dispatch:          ^Dispatch,
 	alarm_at:          i64,
@@ -241,6 +324,7 @@ Dispatch :: struct {
 	reply:       Dispatch_Reply,
 	aborted:     bool,
 	claimed:     bool,
+	scope:       async.Deadline_Scope, // the handler's task's deadline, until end_dispatch
 }
 
 @(private)
@@ -281,7 +365,7 @@ Pending_Event :: struct {
 
 @(private)
 Pending :: struct {
-	done:  sync.Sema,
+	done:  async.Sema,
 	frame: []byte,
 }
 
@@ -310,7 +394,7 @@ Response_Stream :: struct {
 	sent:     u64,
 	consumed: u64,
 	aborted:  bool,
-	cond:     sync.Cond,
+	cond:     async.Cond,
 }
 
 @(private)
@@ -374,15 +458,6 @@ Closure_Job :: struct {
 }
 
 @(private)
-Workers :: struct {
-	mutex:   sync.Mutex,
-	cond:    sync.Cond,
-	ready:   queue.Queue(^Instance),
-	threads: [dynamic]^thread.Thread,
-	stopped: bool,
-}
-
-@(private)
 active_envoy: ^Envoy
 
 @(private)
@@ -393,7 +468,7 @@ on_terminate :: proc "c" (signal: posix.Signal) {
 	}
 	sync.atomic_store(&envoy.draining, true)
 	byte_value := u8(1)
-	posix.write(envoy.wake[1], &byte_value, 1)
+	posix.write(envoy.signals[1], &byte_value, 1)
 }
 
 @(private)
@@ -452,7 +527,7 @@ backoff :: proc(attempt: ^int, retry_after_ms: int) {
 		delay = rand.int_max(min(1_000 << uint(min(attempt^, 3)), 4_000) + 1)
 	}
 	attempt^ += 1
-	time.sleep(time.Duration(delay) * time.Millisecond)
+	async.sleep(time.Duration(delay) * time.Millisecond)
 }
 
 @(private)
@@ -466,18 +541,22 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 	}
 	defer virtual.arena_destroy(&frame_arena)
 
+	if !session_wait_attach(&envoy.waiter, conn.socket) {
+		return 0
+	}
+	defer session_wait_detach(&envoy.waiter)
 	timeout_ms := 0
 	for {
-		descriptors := [2]posix.pollfd{{fd = conn.socket, events = {.IN}}, {fd = envoy.wake[0], events = {.IN}}}
-		posix.poll(raw_data(descriptors[:]), 2, i32(timeout_ms))
-		if .IN in descriptors[1].revents {
-			drain_pipe(envoy.wake[0])
-		}
-		if descriptors[0].revents != {} {
+		switch session_wait(&envoy.waiter, timeout_ms) {
+		case .Readable:
 			if websocket.fill(conn) != nil {
 				log.warn("rivet: connection lost")
 				return 0
 			}
+		case .Failed:
+			log.warn("rivet: connection lost")
+			return 0
+		case .Woken, .Timed_Out:
 		}
 		for {
 			message, found, err := websocket.next(conn)
@@ -572,10 +651,10 @@ metadata_message :: proc(envoy: ^Envoy) -> protocol.To_Rivet {
 
 @(private)
 flush_outbox :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> bool {
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	frames := envoy.outbox
 	envoy.outbox = make([dynamic][]byte, 0, 16, runtime.heap_allocator())
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	defer delete(frames)
 	for frame, index in frames {
 		if websocket.write(conn, .Binary, frame) != nil {
@@ -591,9 +670,9 @@ flush_outbox :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> bool {
 
 @(private)
 enqueue :: proc(envoy: ^Envoy, message: protocol.To_Rivet) {
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	enqueue_locked(envoy, message)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -609,17 +688,16 @@ enqueue_locked :: proc(envoy: ^Envoy, message: protocol.To_Rivet) {
 
 @(private)
 wake :: proc(envoy: ^Envoy) {
-	byte_value := u8(1)
-	posix.write(envoy.wake[1], &byte_value, 1)
+	session_wake(&envoy.waiter)
 }
 
 @(private)
 drop_session :: proc(envoy: ^Envoy) {
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	for _, pending in envoy.pending {
 		pending.frame = nil
-		sync.sema_post(&pending.done)
+		async.sema_post(&pending.done)
 	}
 	clear(&envoy.pending)
 	for frame in envoy.outbox {
@@ -640,7 +718,7 @@ drop_session :: proc(envoy: ^Envoy) {
 	clear(&envoy.requests)
 	for _, stream in envoy.streams {
 		stream.aborted = true
-		sync.cond_broadcast(&stream.cond)
+		async.cond_broadcast(&stream.cond)
 	}
 	clear(&envoy.streams)
 	for key, serial in envoy.sockets {
@@ -653,8 +731,8 @@ drop_session :: proc(envoy: ^Envoy) {
 
 @(private)
 lose_instances :: proc(envoy: ^Envoy) {
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	for _, instance in envoy.instances {
 		instance.phase = .Stopped
 		signal_abort(instance)
@@ -688,10 +766,10 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		envoy.last_contact_ms = now_ms()
 		write_message(conn, protocol.To_Rivet_Pong{ts = value.ts})
 	case protocol.To_Envoy_Init:
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
 		envoy.has_metadata = true
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		envoy.last_contact_ms = now_ms()
 		log.infof("rivet: connected to %s as %s", envoy.config.endpoint, envoy.key)
 		resend_unacked(envoy)
@@ -726,8 +804,8 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 
 @(private)
 resend_unacked :: proc(envoy: ^Envoy) {
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	if sync.atomic_load(&envoy.draining) {
 		envoy.stopping_sent = false
 	}
@@ -740,8 +818,8 @@ resend_unacked :: proc(envoy: ^Envoy) {
 
 @(private)
 acknowledge :: proc(envoy: ^Envoy, checkpoints: []protocol.Actor_Checkpoint) {
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	for checkpoint in checkpoints {
 		for _, instance in envoy.live {
 			if instance.ctx.actor_id != checkpoint.actor_id || instance.ctx.generation != checkpoint.generation {
@@ -763,15 +841,15 @@ acknowledge :: proc(envoy: ^Envoy, checkpoints: []protocol.Actor_Checkpoint) {
 
 @(private)
 complete :: proc(envoy: ^Envoy, request_id: u32, data: []byte) {
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	pending, ok := envoy.pending[request_id]
 	if !ok {
 		return
 	}
 	delete_key(&envoy.pending, request_id)
 	pending.frame = slice_clone(data, runtime.heap_allocator())
-	sync.sema_post(&pending.done)
+	async.sema_post(&pending.done)
 }
 
 @(private)
@@ -779,26 +857,28 @@ round_trip :: proc(envoy: ^Envoy, message: ^protocol.To_Rivet, request_id: ^u32)
 	heap := runtime.heap_allocator()
 	pending := new(Pending, heap)
 	defer free(pending, heap)
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	id := envoy.next_request_id
 	envoy.next_request_id += 1
 	envoy.pending[id] = pending
 	request_id^ = id
 	enqueue_locked(envoy, message^)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 
-	if !sync.sema_wait_with_timeout(&pending.done, REQUEST_TIMEOUT) {
-		sync.mutex_lock(&envoy.mutex)
+	if why := sema_wait_for(&pending.done, REQUEST_TIMEOUT); why != nil {
+		async.mutex_lock(&envoy.mutex)
 		_, waiting := envoy.pending[id]
 		if waiting {
 			delete_key(&envoy.pending, id)
 		}
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		if waiting {
-			return {}, .Timed_Out
+			return {}, transport_error_of(why)
 		}
-		sync.sema_wait(&pending.done)
+		// Answered as it timed out: the answer is on its way, and `pending` is the answerer's until it comes.
+		async.shield()
+		async.sema_wait(&pending.done)
 	}
 	if pending.frame == nil {
 		return {}, .Disconnected
@@ -855,8 +935,8 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 			send_orphan_stopped(envoy, checkpoint, .Error, "unknown actor")
 			return
 		}
-		sync.mutex_lock(&envoy.mutex)
-		defer sync.mutex_unlock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
+		defer async.mutex_unlock(&envoy.mutex)
 		if existing, exists := envoy.instances[checkpoint.actor_id]; exists {
 			if existing.ctx.generation >= checkpoint.generation {
 				return
@@ -871,10 +951,10 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 		envoy.live[instance.serial] = instance
 		push_job(instance, Start_Job{fresh = is_fresh(value.preloaded_kv)})
 	case protocol.Command_Stop_Actor:
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		instance := find_instance(envoy, checkpoint.actor_id, checkpoint.generation)
 		if instance == nil {
-			sync.mutex_unlock(&envoy.mutex)
+			async.mutex_unlock(&envoy.mutex)
 			send_orphan_stopped(envoy, checkpoint, .Ok, "")
 			return
 		}
@@ -885,6 +965,7 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 				// `aborted(ctx)`, and start_instance abandons the start once it returns.
 				instance.startup_stop = value.reason
 				signal_abort(instance)
+				async.cancel(instance.job) // onMigrate's: its waits end at once
 			}
 			kind := Stop_Kind.Sleep
 			if value.reason == .Stop_Intent || value.reason == .Destroy {
@@ -892,7 +973,7 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 			}
 			push_job(instance, Stop_Job{kind = kind})
 		}
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 	}
 }
 
@@ -965,6 +1046,7 @@ new_instance :: proc(envoy: ^Envoy, definition: ^Actor_Definition, checkpoint: p
 	instance.unacked = make([dynamic]Pending_Event, heap)
 	instance.timers = make([dynamic]Timer_Entry, heap)
 	instance.conns = make([dynamic]^Conn, heap)
+	instance.background = make(map[u64]async.Task(async.Nothing), heap)
 	instance.last_active_ms = now_ms()
 	return instance
 }
@@ -982,6 +1064,7 @@ free_instance :: proc(instance: ^Instance) {
 		free_conn(conn)
 	}
 	delete(instance.conns)
+	delete(instance.background)
 	for {
 		job, ok := queue.pop_front_safe(&instance.mailbox)
 		if !ok {
@@ -1016,95 +1099,66 @@ discard_job :: proc(job: Job) {
 
 @(private)
 push_job :: proc(instance: ^Instance, job: Job) {
-	sync.mutex_lock(&instance.mailbox_mutex)
+	async.mutex_lock(&instance.mailbox_mutex)
 	queue.push_back(&instance.mailbox, job)
 	submit := !instance.scheduled
 	instance.scheduled = true
-	sync.mutex_unlock(&instance.mailbox_mutex)
+	async.mutex_unlock(&instance.mailbox_mutex)
 	sync.atomic_store(&instance.last_active_ms, now_ms())
 	if submit {
-		workers_submit(&instance.envoy.workers, instance)
+		// The mailbox's own task, of the runtime: not of whatever pushed the job, whose deadline must not end it.
+		async.detach(async.go_root(run_mailbox, instance))
 	}
 }
 
 @(private)
 is_idle :: proc(instance: ^Instance) -> bool {
-	sync.mutex_lock(&instance.mailbox_mutex)
-	defer sync.mutex_unlock(&instance.mailbox_mutex)
+	async.mutex_lock(&instance.mailbox_mutex)
+	defer async.mutex_unlock(&instance.mailbox_mutex)
 	return !instance.scheduled && queue.len(instance.mailbox) == 0
 }
 
 @(private)
 on_mailbox :: proc(instance: ^Instance) -> bool {
-	return sync.atomic_load(&instance.mailbox_thread) == sync.current_thread_id()
+	return sync.atomic_load(&instance.mailbox_task) == async.caller_id()
 }
 
+// Runs an actor's jobs, one after another, each a task of its own (so that a start stopped during onMigrate can be
+// cancelled without what follows it), until its mailbox is empty.
 @(private)
 run_mailbox :: proc(instance: ^Instance) {
 	envoy := instance.envoy
-	sync.atomic_store(&instance.mailbox_thread, sync.current_thread_id())
 	for {
-		sync.mutex_lock(&instance.mailbox_mutex)
+		async.mutex_lock(&instance.mailbox_mutex)
 		job, ok := queue.pop_front_safe(&instance.mailbox)
 		if !ok {
-			sync.atomic_store(&instance.mailbox_thread, 0)
 			instance.scheduled = false
-			sync.mutex_unlock(&instance.mailbox_mutex)
+			async.mutex_unlock(&instance.mailbox_mutex)
 			break
 		}
-		sync.mutex_unlock(&instance.mailbox_mutex)
-		run_job(instance, job)
+		async.mutex_unlock(&instance.mailbox_mutex)
+		async.mutex_lock(&envoy.mutex)
+		instance.job = async.go(run_job_task, instance, job)
+		running := instance.job
+		async.mutex_unlock(&envoy.mutex)
+		if running == {} {
+			run_job_task(instance, job)
+		} else {
+			async.await(running)
+		}
+		async.mutex_lock(&envoy.mutex)
+		instance.job = {}
+		async.mutex_unlock(&envoy.mutex)
 		sync.atomic_store(&instance.last_active_ms, now_ms())
 	}
 	wake(envoy)
 }
 
 @(private)
-workers_start :: proc(envoy: ^Envoy, count: int) {
-	queue.init(&envoy.workers.ready, allocator = runtime.heap_allocator())
-	for _ in 0 ..< count {
-		worker := thread.create_and_start_with_poly_data2(envoy, context.logger, proc(envoy: ^Envoy, logger: log.Logger) {
-			context.logger = logger
-			workers := &envoy.workers
-			for {
-				sync.mutex_lock(&workers.mutex)
-				for queue.len(workers.ready) == 0 && !workers.stopped {
-					sync.cond_wait(&workers.cond, &workers.mutex)
-				}
-				if workers.stopped {
-					sync.mutex_unlock(&workers.mutex)
-					return
-				}
-				instance := queue.pop_front(&workers.ready)
-				sync.mutex_unlock(&workers.mutex)
-				run_mailbox(instance)
-				free_all(context.temp_allocator)
-			}
-		})
-		append(&envoy.workers.threads, worker)
-	}
-}
-
-@(private)
-workers_submit :: proc(workers: ^Workers, instance: ^Instance) {
-	sync.mutex_lock(&workers.mutex)
-	queue.push_back(&workers.ready, instance)
-	sync.mutex_unlock(&workers.mutex)
-	sync.cond_signal(&workers.cond)
-}
-
-@(private)
-workers_stop :: proc(envoy: ^Envoy) {
-	sync.mutex_lock(&envoy.workers.mutex)
-	envoy.workers.stopped = true
-	sync.mutex_unlock(&envoy.workers.mutex)
-	sync.cond_broadcast(&envoy.workers.cond)
-	for worker in envoy.workers.threads {
-		thread.join(worker)
-		thread.destroy(worker)
-	}
-	delete(envoy.workers.threads)
-	queue.destroy(&envoy.workers.ready)
+run_job_task :: proc(instance: ^Instance, job: Job) {
+	sync.atomic_store(&instance.mailbox_task, async.caller_id())
+	run_job(instance, job)
+	sync.atomic_store(&instance.mailbox_task, 0)
 }
 
 @(private)
@@ -1152,8 +1206,8 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	now := now_ms()
 	next_ms = now + MAX_POLL_MS
 	draining := sync.atomic_load(&envoy.draining)
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 
 	// A stopping node waits for the engine to stop its actors over the advertised drain period
 	// (protocol v10), so a rolling deploy does not wake them all elsewhere at once. Shortly after
@@ -1330,9 +1384,9 @@ queue_event_locked :: proc(instance: ^Instance, event: protocol.Event) {
 
 @(private)
 send_event :: proc(instance: ^Instance, event: protocol.Event) {
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	queue_event_locked(instance, event)
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	wake(instance.envoy)
 }
 

@@ -307,6 +307,8 @@ fetch_error :: proc(response: http.Fetch_Response, err: http.Fetch_Error) -> (ht
 		return response, .Connect_Failed
 	case .Timed_Out:
 		return response, .Timed_Out
+	case .Cancelled:
+		return response, .Cancelled
 	case .Init_Failed, .Failed:
 		return response, .Failed
 	}

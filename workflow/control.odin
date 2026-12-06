@@ -1,9 +1,9 @@
 package workflow
 
 import "core:fmt"
-import "core:sync"
 import "core:time"
 import rivet ".."
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Loop_Options :: struct {
 	history_prune_interval: Maybe(int),
@@ -32,7 +32,7 @@ sleep_until :: proc(wf: ^Workflow, name: string, deadline_ms: i64) -> Error {
 			return Suspend{reason = .Evicted}
 		}
 	}
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	record := &entry.kind.(Sleep_Record)
 	record.state = .Completed
 	entry.dirty = true
@@ -43,7 +43,7 @@ sleep_until :: proc(wf: ^Workflow, name: string, deadline_ms: i64) -> Error {
 plan_sleep :: proc(wf: ^Workflow, name: string, requested: i64) -> (entry: ^Entry, deadline: i64, done: bool, err: Error) {
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -77,7 +77,7 @@ rollback_checkpoint :: proc(wf: ^Workflow, name: string) -> Error {
 	claim_name(wf, name) or_return
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -103,7 +103,7 @@ removed :: proc(wf: ^Workflow, name: string, original: Entry_Type) -> Error {
 	claim_name(wf, name) or_return
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -131,7 +131,7 @@ get_version :: proc(wf: ^Workflow, name: string, latest: int) -> (version: int, 
 	claim_name(wf, name) or_return
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -155,9 +155,9 @@ try_block :: proc(wf: ^Workflow, name: string, body: proc(wf: ^Workflow, data: $
 	begin_entry(wf) or_return
 	defer end_entry(wf)
 	claim_name(wf, name) or_return
-	sync.mutex_lock(&wf.runner.lock)
+	async.mutex_lock(&wf.runner.lock)
 	location, key := locate(wf, name)
-	sync.mutex_unlock(&wf.runner.lock)
+	async.mutex_unlock(&wf.runner.lock)
 	block := child_scope(wf, location, key, wf.scope, wf.cancel)
 	result, err = body(&block, data)
 	if err == nil {
@@ -276,7 +276,7 @@ run_iteration :: proc(wf: ^Workflow, plan: ^Loop_Plan, scope: ^Scope, loop_index
 	key := iteration_key(plan.key, iteration)
 	state: []byte
 	{
-		sync.mutex_guard(&wf.runner.lock)
+		async.mutex_guard(&wf.runner.lock)
 		state = clone_bytes(plan.entry.kind.(Loop_Record).state, context.allocator)
 	}
 	child := child_scope(wf, location, key, scope, wf.cancel)
@@ -289,7 +289,7 @@ run_iteration :: proc(wf: ^Workflow, plan: ^Loop_Plan, scope: ^Scope, loop_index
 plan_loop :: proc(wf: ^Workflow, name: string, initial: []byte) -> (plan: Loop_Plan, err: Error) {
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -330,7 +330,7 @@ plan_loop :: proc(wf: ^Workflow, name: string, initial: []byte) -> (plan: Loop_P
 @(private)
 finish_loop :: proc(runner: ^Runner, plan: ^Loop_Plan, iteration: u32, output: Maybe([]byte), history_size: int, pruned_up_to: u32) -> Error {
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	entry := plan.entry
 	record := &entry.kind.(Loop_Record)
 	set_maybe_bytes(&record.output, output, store.allocator)
@@ -347,7 +347,7 @@ finish_loop :: proc(runner: ^Runner, plan: ^Loop_Plan, iteration: u32, output: M
 @(private)
 advance_loop :: proc(runner: ^Runner, plan: ^Loop_Plan, iteration: u32, state: []byte, prune_interval: int, history_size: int, pruned_up_to: ^u32) -> Error {
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	entry := plan.entry
 	record := &entry.kind.(Loop_Record)
 	delete(record.state, store.allocator)

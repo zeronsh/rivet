@@ -7,8 +7,10 @@ import "core:encoding/endian"
 import "core:log"
 import "core:mem/virtual"
 import "core:sync"
+import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/bare"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 @(private)
 INTERNAL_SCHEMA_VERSION :: 2
@@ -81,8 +83,8 @@ run_job :: proc(instance: ^Instance, job: Job) {
 
 @(private)
 phase_of :: proc(instance: ^Instance) -> Phase {
-	sync.mutex_lock(&instance.envoy.mutex)
-	defer sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
+	defer async.mutex_unlock(&instance.envoy.mutex)
 	return instance.phase
 }
 
@@ -93,22 +95,35 @@ accepting :: proc(instance: ^Instance) -> bool {
 }
 
 @(private)
+// Begins a handler's dispatch: timed by the envoy, which answers for it once its time is up, and by its task's deadline,
+// so that whatever the handler waits on then (a fetch, a sleep, a call to another actor) ends at once with a timeout.
 begin_dispatch :: proc(instance: ^Instance, ctx: ^Context, dispatch: ^Dispatch, timeout_ms: int, hook: string, reply: Dispatch_Reply) {
 	dispatch^ = {deadline_ms = now_ms() + i64(timeout_ms), timeout_ms = timeout_ms, hook = hook, reply = reply}
+	dispatch.scope = async.deadline_begin(time.time_add(time.now(), time.Duration(timeout_ms) * time.Millisecond))
 	ctx.dispatch = dispatch
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	instance.dispatch = dispatch
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	wake(instance.envoy)
 }
 
 @(private)
 end_dispatch :: proc(instance: ^Instance, ctx: ^Context, dispatch: ^Dispatch) -> (owned: bool) {
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.deadline_end(dispatch.scope)
+	async.mutex_lock(&instance.envoy.mutex)
 	if instance.dispatch == dispatch {
 		instance.dispatch = nil
 	}
-	sync.mutex_unlock(&instance.envoy.mutex)
+	// Finished past its time before the envoy came to answer for it (its task shared a loop with a handler that blocked
+	// the thread, say): answered just as the envoy would have, and not by the handler.
+	if now_ms() >= dispatch.deadline_ms {
+		if _, lifecycle := dispatch.reply.(Lifecycle_Reply); lifecycle {
+			claim(dispatch) // its caller reports the timeout
+		} else {
+			dispatch_timed_out_locked(instance, dispatch)
+		}
+	}
+	async.mutex_unlock(&instance.envoy.mutex)
 	ctx.dispatch = nil
 	return claim(dispatch)
 }
@@ -158,9 +173,9 @@ start_instance :: proc(instance: ^Instance, job: Start_Job) {
 	}
 	ctx := instance.ctx
 	if err := start_sequence(instance, &ctx, job); err != nil {
-		sync.mutex_lock(&instance.envoy.mutex)
+		async.mutex_lock(&instance.envoy.mutex)
 		reason, stopped := instance.startup_stop.?
-		sync.mutex_unlock(&instance.envoy.mutex)
+		async.mutex_unlock(&instance.envoy.mutex)
 		if stopped && reason != .Lost {
 			// The engine stopped this generation during onMigrate: a clean stop, not a failed
 			// start. A destroy still runs onDestroy, bounded by the sleep grace period.
@@ -168,25 +183,25 @@ start_instance :: proc(instance: ^Instance, job: Start_Job) {
 			if reason == .Destroy || reason == .Stop_Intent {
 				destroy_after_migration_abort(instance, &ctx)
 			}
-			sync.mutex_lock(&instance.envoy.mutex)
+			async.mutex_lock(&instance.envoy.mutex)
 			stop_locked(instance, .Ok, "")
-			sync.mutex_unlock(&instance.envoy.mutex)
+			async.mutex_unlock(&instance.envoy.mutex)
 			return
 		}
 		message := error_string(err)
 		log.errorf("rivet: %s %s failed to start: %s", instance.ctx.name, instance.ctx.actor_id, message)
-		sync.mutex_lock(&instance.envoy.mutex)
+		async.mutex_lock(&instance.envoy.mutex)
 		stop_locked(instance, .Error, message)
-		sync.mutex_unlock(&instance.envoy.mutex)
+		async.mutex_unlock(&instance.envoy.mutex)
 		return
 	}
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	started := instance.phase == .Starting
 	if started {
 		instance.phase = .Running
 		queue_event_locked(instance, protocol.Event_Actor_State_Update{state = protocol.Actor_State_Running{}})
 	}
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	wake(instance.envoy)
 	if !started {
 		return
@@ -218,17 +233,17 @@ start_sequence :: proc(instance: ^Instance, ctx: ^Context, job: Start_Job) -> Er
 		migrate :: proc(ctx: ^Context, is_new: bool) -> Error {
 			return ctx.instance.definition.hooks.on_migrate(ctx, is_new)
 		}
-		sync.mutex_lock(&instance.envoy.mutex)
+		async.mutex_lock(&instance.envoy.mutex)
 		instance.migrating = true
-		sync.mutex_unlock(&instance.envoy.mutex)
+		async.mutex_unlock(&instance.envoy.mutex)
 		dispatch: Dispatch
 		begin_dispatch(instance, ctx, &dispatch, definition.options.on_migrate_timeout_ms, "onMigrate", Lifecycle_Reply{})
 		err := sql_transaction(ctx, migrate, is_new)
 		owned := end_dispatch(instance, ctx, &dispatch)
-		sync.mutex_lock(&instance.envoy.mutex)
+		async.mutex_lock(&instance.envoy.mutex)
 		instance.migrating = false
 		_, stopped := instance.startup_stop.?
-		sync.mutex_unlock(&instance.envoy.mutex)
+		async.mutex_unlock(&instance.envoy.mutex)
 		if stopped {
 			return Remote_Error{status = 503, group = "actor", code = "stopping", message = "Actor stopped during onMigrate"}
 		}
@@ -433,13 +448,13 @@ clone_string :: proc(text: string, allocator: runtime.Allocator) -> string {
 @(private)
 begin_grace :: proc(instance: ^Instance, job: Stop_Job) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if instance.phase != .Running {
 		phase := instance.phase
 		if phase == .Starting {
 			stop_locked(instance, .Ok, "")
 		}
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		return
 	}
 	instance.phase = .Grace
@@ -447,7 +462,7 @@ begin_grace :: proc(instance: ^Instance, job: Stop_Job) {
 	instance.grace_deadline_ms = now_ms() + i64(instance.definition.options.sleep_grace_period_ms)
 	instance.alarm_posted = true
 	signal_abort(instance)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 
 	ctx := instance.ctx
@@ -470,9 +485,9 @@ begin_grace :: proc(instance: ^Instance, job: Stop_Job) {
 @(private)
 finalize_instance :: proc(instance: ^Instance, job: Finalize_Job) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if instance.phase != .Grace {
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		return
 	}
 	instance.phase = .Finalizing
@@ -481,7 +496,7 @@ finalize_instance :: proc(instance: ^Instance, job: Finalize_Job) {
 		entry.call.release(entry.call.closure)
 	}
 	clear(&instance.timers)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 
 	ctx := instance.ctx
 	if job.deadline_reached {
@@ -496,9 +511,9 @@ finalize_instance :: proc(instance: ^Instance, job: Finalize_Job) {
 		clear_alarm(instance)
 	}
 
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	stop_locked(instance, .Ok, "")
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	log.infof("rivet: stopped %s %s (%v)", ctx.name, ctx.actor_id, kind)
 }
 

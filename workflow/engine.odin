@@ -3,9 +3,9 @@ package workflow
 import "base:runtime"
 import "core:log"
 import "core:mem/virtual"
-import "core:sync"
 import "core:time"
 import rivet ".."
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 DEFAULT_MAX_RETRIES :: 3
 DEFAULT_RETRY_BACKOFF_BASE :: 100 * time.Millisecond
@@ -58,7 +58,7 @@ Runner :: struct {
 	driver:  ^Driver,
 	options: Options,
 	store:   Store,
-	lock:    sync.Mutex,
+	lock:    async.Mutex,
 	visited: map[string]struct {},
 	mode:    Mode,
 	actions: [dynamic]Rollback_Action,
@@ -197,10 +197,10 @@ execute_pass :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Outcome
 		if err := execute_rollback(runner, root_scope, body); err != nil {
 			return {state = store.state, err = rollback_outcome_error(err)}
 		}
-		sync.mutex_lock(&runner.lock)
+		async.mutex_lock(&runner.lock)
 		store.state = .Failed
 		flush_err := flush(runner)
-		sync.mutex_unlock(&runner.lock)
+		async.mutex_unlock(&runner.lock)
 		if flush_err != nil {
 			return {state = .Rolling_Back, err = flush_err}
 		}
@@ -215,11 +215,11 @@ execute_pass :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Outcome
 	store.state = .Running
 	err := body(&root)
 
-	sync.mutex_lock(&runner.lock)
+	async.mutex_lock(&runner.lock)
 	if err == nil {
 		store.state = .Completed
 		flush_err := flush(runner)
-		sync.mutex_unlock(&runner.lock)
+		async.mutex_unlock(&runner.lock)
 		if flush_err != nil {
 			return {state = .Running, err = flush_err}
 		}
@@ -235,7 +235,7 @@ execute_pass :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Outcome
 		case .Sleep, .Retry:
 			store.state = .Sleeping
 			flush_err := flush(runner)
-			sync.mutex_unlock(&runner.lock)
+			async.mutex_unlock(&runner.lock)
 			if flush_err != nil {
 				return {state = .Running, err = flush_err}
 			}
@@ -245,19 +245,19 @@ execute_pass :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Outcome
 			return {state = .Sleeping, wake_at = value.deadline}
 		case .Evicted, .Rollback_Stop:
 			flush_err := flush(runner)
-			sync.mutex_unlock(&runner.lock)
+			async.mutex_unlock(&runner.lock)
 			return {state = store.state, err = flush_err}
 		}
 	case Failure:
 		#partial switch value.kind {
 		case .Storage, .Corrupt_History:
-			sync.mutex_unlock(&runner.lock)
+			async.mutex_unlock(&runner.lock)
 			return {state = store.state, err = err}
 		case .Missing_Rollback_Checkpoint:
 			store.state = .Failed
 			set_store_error(store, error_info(err))
 			flush_err := flush(runner)
-			sync.mutex_unlock(&runner.lock)
+			async.mutex_unlock(&runner.lock)
 			if flush_err != nil {
 				return {state = .Running, err = flush_err}
 			}
@@ -271,17 +271,17 @@ execute_pass :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Outcome
 	set_store_error(store, error_info(err))
 	store.state = .Rolling_Back
 	flush_err := flush(runner)
-	sync.mutex_unlock(&runner.lock)
+	async.mutex_unlock(&runner.lock)
 	if flush_err != nil {
 		return {state = .Running, err = flush_err}
 	}
 	if rollback_err := execute_rollback(runner, root_scope, body); rollback_err != nil {
 		return {state = store.state, err = rollback_outcome_error(rollback_err)}
 	}
-	sync.mutex_lock(&runner.lock)
+	async.mutex_lock(&runner.lock)
 	store.state = .Failed
 	flush_err = flush(runner)
-	sync.mutex_unlock(&runner.lock)
+	async.mutex_unlock(&runner.lock)
 	if flush_err != nil {
 		return {state = .Rolling_Back, err = flush_err}
 	}
@@ -328,10 +328,10 @@ execute_rollback :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Err
 			return Suspend{reason = .Evicted}
 		}
 		action := &runner.actions[index]
-		sync.mutex_lock(&runner.lock)
+		async.mutex_lock(&runner.lock)
 		metadata, found := runner.store.metadata[action.entry_id]
 		skip := found && metadata.rollback_completed_at != nil
-		sync.mutex_unlock(&runner.lock)
+		async.mutex_unlock(&runner.lock)
 		if !found || skip {
 			continue
 		}
@@ -361,7 +361,7 @@ execute_rollback :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Err
 			return Suspend{reason = .Evicted}
 		}
 
-		sync.mutex_lock(&runner.lock)
+		async.mutex_lock(&runner.lock)
 		event: Maybe(Rollback_Error_Event)
 		if rollback_err == nil {
 			metadata.rollback_completed_at = u64(max(driver.now(driver.data), 0))
@@ -373,7 +373,7 @@ execute_rollback :: proc(runner: ^Runner, root_scope: ^Scope, body: Body) -> Err
 		}
 		metadata.dirty = true
 		flush_err := flush(runner)
-		sync.mutex_unlock(&runner.lock)
+		async.mutex_unlock(&runner.lock)
 		if value, has_event := event.?; has_event {
 			notify(runner, value)
 		}

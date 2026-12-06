@@ -7,6 +7,7 @@ import "core:sync"
 import "core:thread"
 import "core:time"
 import rivet ".."
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 @(private)
 ABORT_POLL :: 100 * time.Millisecond
@@ -15,8 +16,8 @@ IDLE_WAIT :: time.Hour
 
 @(private)
 Signal :: struct {
-	mutex: sync.Mutex,
-	cond:  sync.Cond,
+	mutex: async.Mutex,
+	cond:  async.Cond,
 	refs:  i32,
 }
 
@@ -41,9 +42,9 @@ signal_release :: proc(signal: ^Signal) {
 
 @(private)
 signal_broadcast :: proc(signal: ^Signal) {
-	sync.mutex_lock(&signal.mutex)
-	sync.cond_broadcast(&signal.cond)
-	sync.mutex_unlock(&signal.mutex)
+	async.mutex_lock(&signal.mutex)
+	async.cond_broadcast(&signal.cond)
+	async.mutex_unlock(&signal.mutex)
 }
 
 @(private)
@@ -161,7 +162,7 @@ run_body :: proc(wf: ^Workflow, invoke: Body_Invoke, payload: rawptr, payload_si
 	}
 	started := time.tick_now()
 	signal := runner.signal
-	sync.mutex_lock(&signal.mutex)
+	async.mutex_lock(&signal.mutex)
 	outcome = .Done
 	for !block.done {
 		if is_cancelled(wf.cancel) {
@@ -184,7 +185,7 @@ run_body :: proc(wf: ^Workflow, invoke: Body_Invoke, payload: rawptr, payload_si
 		if abort_aware {
 			wait = min(wait, ABORT_POLL)
 		}
-		sync.cond_wait_with_timeout(&signal.cond, &signal.mutex, wait)
+		cond_wait_for(&signal.cond, &signal.mutex, wait)
 	}
 	if block.done {
 		outcome = .Done
@@ -194,7 +195,7 @@ run_body :: proc(wf: ^Workflow, invoke: Body_Invoke, payload: rawptr, payload_si
 		scope_retain(wf.scope)
 		block.keep = wf.scope
 	}
-	sync.mutex_unlock(&signal.mutex)
+	async.mutex_unlock(&signal.mutex)
 	block_release(block)
 	return
 }
@@ -223,14 +224,14 @@ body_main :: proc(ctx: ^rivet.Context, arg: rawptr) {
 	heap := runtime.heap_allocator()
 	output, err := invoke_scoped(block.invoke, block.payload, ctx, heap)
 	signal := block.signal
-	sync.mutex_lock(&signal.mutex)
+	async.mutex_lock(&signal.mutex)
 	block.done = true
 	block.output = output
 	block.err = err
 	keep := block.keep
 	block.keep = nil
-	sync.cond_broadcast(&signal.cond)
-	sync.mutex_unlock(&signal.mutex)
+	async.cond_broadcast(&signal.cond)
+	async.mutex_unlock(&signal.mutex)
 	scope_release(keep)
 	block_release(block)
 }
@@ -251,19 +252,36 @@ block_release :: proc(block: ^Body_Block) {
 	free(block, heap)
 }
 
+// A workflow's worker: a task of the runtime's (not of what started it: a branch outlives no deadline of its starter's),
+// or, off a runtime, a thread.
+@(private)
+Worker :: struct {
+	task:   async.Task(async.Nothing),
+	thread: ^thread.Thread,
+}
+
 @(private)
 Thread_Start :: struct {
 	run: proc(arg: rawptr),
 	arg: rawptr,
 }
 
+// Starts run(arg) as a worker; zero if it could not be. A detached one is let go of: it is not finished.
 @(private)
-start_thread :: proc(run: proc(arg: rawptr), arg: rawptr, self_cleanup := false) -> ^thread.Thread {
+start_thread :: proc(run: proc(arg: rawptr), arg: rawptr, detached := false) -> Worker {
+	if task := async.go_root(run, arg); task != {} {
+		if detached {
+			async.detach(task)
+		}
+		return {task = task}
+	}
 	context.allocator = runtime.heap_allocator()
-	return thread.create_and_start_with_poly_data(Thread_Start{run = run, arg = arg}, proc(start: Thread_Start) {
+	worker := thread.create_and_start_with_poly_data(Thread_Start{run = run, arg = arg}, proc(start: Thread_Start) {
 		defer release_thread_temp()
 		start.run(start.arg)
-	}, context, self_cleanup = self_cleanup)
+		async.thread_end()
+	}, context, self_cleanup = detached)
+	return {thread = worker}
 }
 
 @(private)
@@ -273,10 +291,24 @@ release_thread_temp :: proc() {
 	}
 }
 
+// Waits for a worker to end, whatever happens meanwhile to the caller: what it uses is let go of after.
 @(private)
-finish_thread :: proc(worker: ^thread.Thread) {
-	thread.join(worker)
-	thread.destroy(worker)
+finish_thread :: proc(worker: Worker) {
+	if worker.thread != nil {
+		thread.join(worker.thread)
+		thread.destroy(worker.thread)
+		return
+	}
+	async.shield()
+	async.await(worker.task)
+}
+
+// Waits on a Cond for at most `d`, or until the caller's own deadline or cancellation. Its mutex is held again on
+// return either way.
+@(private)
+cond_wait_for :: proc(cond: ^async.Cond, mutex: ^async.Mutex, d: time.Duration) -> async.Error {
+	async.timeout(d)
+	return async.cond_wait(cond, mutex)
 }
 
 @(private)

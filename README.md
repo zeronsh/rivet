@@ -90,6 +90,14 @@ handle := rivet.get_or_create(client, counter.actor, "default")
 count, err := rivet.call(handle, counter.increment, {amount = 1})
 ```
 
+### Handlers are tasks
+
+Every actor's hooks, actions and background tasks run as tasks of [odinlibs/async](https://github.com/zeronsh/odinlibs/tree/main/async), many to a thread. `serve` starts a runtime for them when called off a task, and uses the caller's when called on one. The engine's connection is kept on a thread of its own.
+
+An action's timeout (`action_timeout_ms`) is also its task's deadline. When it passes, the engine is told the action timed out (408), and whatever the handler is waiting on through async (`async.sleep`, `http.fetch`, a websocket, a call to another actor, a lock) ends at once with a timeout, so that the actor's next action is not held up behind it. Lifecycle hooks are timed the same way, and a stop or sleep cancels an actor's background tasks.
+
+A handler that blocks its thread instead (`time.sleep`, a synchronous library, long computation) holds up the other tasks that share that thread until it returns. Give such work to `async.blocking`, which runs it on a pool thread while the task waits.
+
 ## Development
 
 ```console
@@ -99,13 +107,13 @@ $ opm build e2e -out:sdk-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOK
 $ opm build workflow/e2e -out:wf-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./wf-probe
 ```
 
-The probes host their own actors and check them live against the engine: 44 checks for the SDK, and a workflow run through a long sleep, an alarm and a replay. `scripts/wake-failures.sh` then reads the engine's metrics and fails on any actor wake failure, which is how a missing alarm ack shows up (start the engine with `RIVET_ALARM_ACK_TIMEOUT_MS=5000` so it shows up quickly). `RIVET_PROBE_SCENARIO=slow-migrate ./sdk-probe` instead holds an actor in onMigrate until the engine gives up on its start, against an engine started with short thresholds:
+The probes host their own actors and check them live against the engine: 46 checks for the SDK, ending with a SIGTERM drain, and a workflow run through a long sleep, an alarm and a replay. `scripts/wake-failures.sh` then reads the engine's metrics and fails on any actor wake failure, which is how a missing alarm ack shows up (start the engine with `RIVET_ALARM_ACK_TIMEOUT_MS=5000` so it shows up quickly). `RIVET_PROBE_SCENARIO=slow-migrate ./sdk-probe` instead holds an actor in onMigrate until the engine gives up on its start, against an engine started with short thresholds:
 
 ```
 $ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh
 ```
 
-opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
+opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`. This branch follows odinlibs' `async` branch until that is released.
 
 Releasing: tag `vX.Y.Z` and push the tag.
 

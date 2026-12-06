@@ -5,8 +5,10 @@ import "core:log"
 import "core:os"
 import "core:strings"
 import "core:sync"
+import "core:sys/posix"
 import "core:thread"
 import "core:time"
+import "pkg:github.com/zeronsh/odinlibs/async"
 import "pkg:github.com/zeronsh/odinlibs/http"
 import rivet ".."
 import "pkg:github.com/zeronsh/odinlibs/websocket"
@@ -161,8 +163,8 @@ register :: proc(registry: ^rivet.Registry) {
 		return false, rivet.Remote_Error{group = "probe", code = "secret", message = "hidden detail"}
 	})
 	rivet.implement(definition, slow, proc(ctx: ^rivet.Context, vars: ^Vars, ms: i64) -> (bool, rivet.Error) {
-		time.sleep(time.Duration(ms) * time.Millisecond)
-		return !rivet.aborted(ctx), nil
+		// Ends at the action's timeout, not after `ms`: a handler's waits end with it.
+		return async.sleep(time.Duration(ms) * time.Millisecond) == nil, nil
 	})
 	rivet.implement(definition, decorated, proc(ctx: ^rivet.Context, vars: ^Vars, args: rivet.None) -> (string, rivet.Error) {
 		return "plain", nil
@@ -540,6 +542,9 @@ conn_checks :: proc(handle: rivet.Handle(Probe, Probe_Input, Probe_Params)) {
 
 INSPECTOR_TOKEN :: "probe-inspector-token"
 
+served: bool // serve has returned
+serve_err: rivet.Error
+
 inspector_checks :: proc(client: rivet.Client, actor_id: string) {
 	url := fmt.tprintf("%s/gateway/%s/inspector/summary?rvt-namespace=%s", client.endpoint, actor_id, client.namespace)
 	gateway := fmt.tprintf("x-rivet-token: %s", client.token)
@@ -565,7 +570,8 @@ main :: proc() {
 	register(&registry)
 	envoy_thread := thread.create_and_start_with_poly_data2(&registry, &config, proc(registry: ^rivet.Registry, config: ^rivet.Config) {
 		context.logger = log.create_console_logger(.Info, {.Level, .Time})
-		rivet.serve(registry, config^)
+		serve_err = rivet.serve(registry, config^)
+		sync.atomic_store(&served, true)
 	})
 	_ = envoy_thread
 	time.sleep(2 * time.Second)
@@ -599,8 +605,13 @@ main :: proc() {
 	_, crash_err := rivet.call(handle, crash, {})
 	check("non-public errors are masked", remote_code(crash_err) == "500 probe.secret An internal error occurred", remote_code(crash_err))
 
-	_, slow_err := rivet.call(handle, slow, 3_000)
+	_, slow_err := rivet.call(handle, slow, 30_000)
 	check("action timeout replies 408", remote_code(slow_err) == "408 actor.action_timed_out Action timed out", remote_code(slow_err))
+	// Actions run one at a time: had the handler slept on, the next call would wait for it.
+	after_start := time.now()
+	_, next_err := rivet.call(handle, ping, 1)
+	after_took := time.since(after_start)
+	check("action timeout ends the handler's wait", next_err == nil && after_took < 5 * time.Second, after_took)
 
 	decorated_value, decorated_err := rivet.call(handle, decorated, {})
 	check("onBeforeActionResponse rewrites output", decorated_err == nil && decorated_value == "decorated!", decorated_value)
@@ -685,6 +696,16 @@ main :: proc() {
 	time.sleep(2 * time.Second)
 	_, gone_err := rivet.call(rivet.get(client, probe, key), stats, {})
 	check("destroyed actor is gone", gone_err != nil, remote_code(gone_err))
+
+	drain_start := time.now()
+	posix.kill(posix.getpid(), .SIGTERM)
+	for _ in 0 ..< 600 {
+		if sync.atomic_load(&served) {
+			break
+		}
+		time.sleep(100 * time.Millisecond)
+	}
+	check("SIGTERM drains the envoy and serve returns", sync.atomic_load(&served) && serve_err == nil, time.since(drain_start))
 
 	fmt.printfln("%d failures", failures)
 	os.exit(1 if failures > 0 else 0)

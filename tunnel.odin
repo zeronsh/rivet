@@ -8,6 +8,7 @@ import "core:strings"
 import "core:sync"
 import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Stream :: struct {
 	envoy:    ^Envoy,
@@ -42,10 +43,10 @@ respond_stream :: proc(ctx: ^Context, status: int, headers: map[string]string) -
 		all_headers[name] = value
 	}
 	add_actor_headers(instance, &all_headers)
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	envoy.streams[key] = state
 	send_tunnel_locked(envoy, key, protocol.To_Rivet_Response_Start{status = u16(status), headers = all_headers, stream = true})
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 	stream = new_clone(Stream{envoy = envoy, key = key, state = state}, context.allocator)
 	exchange.stream = stream
@@ -60,17 +61,20 @@ stream_write :: proc(stream: ^Stream, data: []byte) -> bool {
 	remaining := data
 	for len(remaining) > 0 {
 		chunk := remaining[:min(len(remaining), STREAM_CHUNK)]
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		for !stream.state.aborted && stream.state.sent + u64(len(chunk)) - stream.state.consumed > RESPONSE_WINDOW {
-			sync.cond_wait_with_timeout(&stream.state.cond, &envoy.mutex, REQUEST_TIMEOUT)
+			if cond_wait_for(&stream.state.cond, &envoy.mutex, REQUEST_TIMEOUT) != nil && async.check() != nil {
+				async.mutex_unlock(&envoy.mutex) // the handler is cancelled, or out of time
+				return false
+			}
 		}
 		if stream.state.aborted {
-			sync.mutex_unlock(&envoy.mutex)
+			async.mutex_unlock(&envoy.mutex)
 			return false
 		}
 		stream.state.sent += u64(len(chunk))
 		send_tunnel_locked(envoy, stream.key, protocol.To_Rivet_Response_Chunk{body = chunk, finish = false})
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		wake(envoy)
 		remaining = remaining[len(chunk):]
 	}
@@ -87,14 +91,14 @@ stream_end :: proc(stream: ^Stream) {
 	}
 	stream.finished = true
 	envoy := stream.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if !stream.state.aborted {
 		send_tunnel_locked(envoy, stream.key, protocol.To_Rivet_Response_Chunk{finish = true})
 	}
 	if current, found := envoy.streams[stream.key]; found && current == stream.state {
 		delete_key(&envoy.streams, stream.key)
 	}
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 	free(stream.state, runtime.heap_allocator())
 	stream.state = nil
@@ -103,8 +107,8 @@ stream_end :: proc(stream: ^Stream) {
 @(private)
 handle_tunnel :: proc(envoy: ^Envoy, message: protocol.To_Envoy_Tunnel_Message) {
 	key := Tunnel_Key{gateway_id = message.message_id.gateway_id, request_id = message.message_id.request_id}
-	sync.mutex_lock(&envoy.mutex)
-	defer sync.mutex_unlock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
 	defer wake(envoy)
 	switch value in message.message_kind {
 	case protocol.To_Envoy_Request_Start:
@@ -164,12 +168,12 @@ handle_tunnel :: proc(envoy: ^Envoy, message: protocol.To_Envoy_Tunnel_Message) 
 		}
 		if stream, ok := envoy.streams[key]; ok {
 			stream.aborted = true
-			sync.cond_broadcast(&stream.cond)
+			async.cond_broadcast(&stream.cond)
 		}
 	case protocol.To_Envoy_Response_Body_Window_Update:
 		if stream, ok := envoy.streams[key]; ok {
 			stream.consumed = max(stream.consumed, value.consumed_bytes)
-			sync.cond_broadcast(&stream.cond)
+			async.cond_broadcast(&stream.cond)
 		}
 	case protocol.To_Envoy_Web_Socket_Open:
 		instance, code := admit(envoy, value.actor_id, value.actor_generation)
@@ -260,11 +264,11 @@ free_request :: proc(request: ^Tunnel_Request) {
 @(private)
 finish_request :: proc(instance: ^Instance, tunnel: ^Tunnel_Request) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if current, found := envoy.requests[tunnel.key]; found && current == tunnel {
 		delete_key(&envoy.requests, tunnel.key)
 	}
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	sync.atomic_sub(&instance.http_active, 1)
 	sync.atomic_store(&instance.last_active_ms, now_ms())
 	free_request(tunnel)
@@ -273,9 +277,9 @@ finish_request :: proc(instance: ^Instance, tunnel: ^Tunnel_Request) {
 
 @(private)
 send_tunnel :: proc(envoy: ^Envoy, key: Tunnel_Key, kind: protocol.To_Rivet_Tunnel_Message_Kind) {
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_tunnel_locked(envoy, key, kind)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -343,9 +347,9 @@ run_request :: proc(instance: ^Instance, tunnel: ^Tunnel_Request) {
 	}
 	envoy := instance.envoy
 	if !accepting(instance) {
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		send_unavailable_locked(envoy, tunnel.key, "envoy.actor_not_found")
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		return
 	}
 	request := &tunnel.request
@@ -368,9 +372,9 @@ run_request :: proc(instance: ^Instance, tunnel: ^Tunnel_Request) {
 		return
 	}
 	add_actor_headers(instance, &response.headers)
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_response_locked(envoy, tunnel.key, response.status, response.headers, response.body[:])
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -379,9 +383,9 @@ respond_error :: proc(instance: ^Instance, key: Tunnel_Key, encoding: Encoding, 
 	remote := err
 	remote.actor = actor_specifier(instance)
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_error_response_locked(envoy, key, encoding, remote)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -507,8 +511,8 @@ run_http_action :: proc(instance: ^Instance, ctx: ^Context, request: ^http.Reque
 	headers["content-type"] = content_type(encoding)
 	add_actor_headers(instance, &headers)
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_response_locked(envoy, key, 200, headers, body)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }

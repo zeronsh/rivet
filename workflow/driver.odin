@@ -5,6 +5,7 @@ import "core:slice"
 import "core:sync"
 import "core:time"
 import rivet ".."
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Row :: struct {
 	key:   []byte,
@@ -47,7 +48,7 @@ Driver :: struct {
 }
 
 Memory_Driver :: struct {
-	mutex:       sync.Mutex,
+	mutex:       async.Mutex,
 	rows:        map[string][]byte,
 	wake_at:     Maybe(i64),
 	offset_ms:   i64,
@@ -89,17 +90,17 @@ memory_destroy :: proc(memory: ^Memory_Driver) {
 }
 
 memory_put :: proc(memory: ^Memory_Driver, key: []byte, value: []byte) {
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	memory_put_locked(memory, key, value)
 }
 
 memory_get :: proc(memory: ^Memory_Driver, key: []byte) -> (value: []byte, found: bool) {
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	return memory.rows[string(key)]
 }
 
 memory_snapshot :: proc(memory: ^Memory_Driver, allocator := context.allocator) -> []Row {
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	rows := make([]Row, len(memory.rows), allocator)
 	index := 0
 	for key, value in memory.rows {
@@ -146,7 +147,7 @@ memory_load :: proc(data: rawptr, allocator: runtime.Allocator) -> ([]Row, rivet
 @(private)
 memory_write :: proc(data: rawptr, rows: []Row) -> rivet.Error {
 	memory := (^Memory_Driver)(data)
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	if memory.fail_writes {
 		return rivet.Transport_Error.Failed
 	}
@@ -160,7 +161,7 @@ memory_write :: proc(data: rawptr, rows: []Row) -> rivet.Error {
 @(private)
 memory_remove :: proc(data: rawptr, removal: Removal) -> rivet.Error {
 	memory := (^Memory_Driver)(data)
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	for key in removal.keys {
 		memory_delete_locked(memory, string(key))
 	}
@@ -182,7 +183,7 @@ memory_remove :: proc(data: rawptr, removal: Removal) -> rivet.Error {
 @(private)
 memory_set_wake_at :: proc(data: rawptr, wake_at: Maybe(i64)) -> rivet.Error {
 	memory := (^Memory_Driver)(data)
-	sync.mutex_guard(&memory.mutex)
+	async.mutex_guard(&memory.mutex)
 	memory.wake_at = wake_at
 	return nil
 }
@@ -227,8 +228,8 @@ memory_spawn :: proc(data: rawptr, job: Job) -> bool {
 		job, ctx := start.job, start.ctx
 		free(start, runtime.heap_allocator())
 		job.run(ctx, job.arg)
-	}, start, self_cleanup = true)
-	if worker == nil {
+	}, start, detached = true)
+	if worker == {} {
 		free(start, runtime.heap_allocator())
 		return false
 	}

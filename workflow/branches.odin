@@ -3,8 +3,8 @@ package workflow
 import "base:runtime"
 import "core:strings"
 import "core:sync"
-import "core:thread"
 import "core:time"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Branch :: struct($D: typeid, $R: typeid) {
 	name: string,
@@ -85,7 +85,7 @@ Branch_Task :: struct {
 	err:       Error,
 	finish:    proc(task: ^Branch_Task),
 	owner:     rawptr,
-	worker:    ^thread.Thread,
+	worker:    Worker,
 }
 
 @(private)
@@ -147,13 +147,13 @@ run_join :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (outputs:
 		run_branch(tasks[len(tasks) - 1])
 	}
 	for task in tasks {
-		if task.worker != nil {
+		if task.worker != {} {
 			finish_thread(task.worker)
 		}
 	}
 
 	{
-		sync.mutex_guard(&runner.lock)
+		async.mutex_guard(&runner.lock)
 		flush(runner) or_return
 	}
 	if state.control != nil {
@@ -190,7 +190,7 @@ run_join :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (outputs:
 plan_join :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec, outputs: []Maybe([]byte), failed: ^[dynamic]string, tasks: ^[dynamic]^Branch_Task, state: ^Join_State) -> Error {
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -249,7 +249,7 @@ finish_join_branch :: proc(task: ^Branch_Task) {
 	state := (^Join_State)(task.owner)
 	runner := task.parent.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	status := find_branch(state.entry.kind.(Join_Record).branches, task.spec.name)
 	state.entry.dirty = true
 	switch value in task.err {
@@ -304,7 +304,7 @@ Race_State :: struct {
 	yielded:    map[int]i64,
 	failures:   [dynamic]string,
 	version:    u64,
-	workers:    [dynamic]^thread.Thread,
+	workers:    [dynamic]Worker,
 }
 
 @(private)
@@ -317,7 +317,7 @@ run_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (winner: 
 		cancel   = {parent = wf.cancel},
 		yielded  = make(map[int]i64),
 		failures = make([dynamic]string),
-		workers  = make([dynamic]^thread.Thread),
+		workers  = make([dynamic]Worker),
 	}
 	tasks := make([]^Branch_Task, len(specs))
 	settled: bool
@@ -339,7 +339,7 @@ run_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (winner: 
 		wake_at: Maybe(i64)
 		running: int
 		{
-			sync.mutex_guard(&runner.lock)
+			async.mutex_guard(&runner.lock)
 			running = state.running
 			can_wake := state.control == nil && !is_cancelled(&state.cancel) && !driver.aborted(driver.data)
 			if can_wake {
@@ -373,7 +373,7 @@ run_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (winner: 
 			if scheduled, has_scheduled := scheduled_wake.?; !has_scheduled || scheduled != deadline {
 				scheduled_wake = deadline
 				if wake_err := driver.set_wake_at(driver.data, deadline); wake_err != nil {
-					sync.mutex_guard(&runner.lock)
+					async.mutex_guard(&runner.lock)
 					state.control = pick_control(state.control, storage_failure(wake_err))
 				}
 				continue
@@ -382,11 +382,11 @@ run_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (winner: 
 		}
 		wait = min(wait, ABORT_POLL)
 		signal := runner.signal
-		sync.mutex_lock(&signal.mutex)
+		async.mutex_lock(&signal.mutex)
 		if sync.atomic_load(&state.version) == version {
-			sync.cond_wait_with_timeout(&signal.cond, &signal.mutex, wait)
+			cond_wait_for(&signal.cond, &signal.mutex, wait)
 		}
-		sync.mutex_unlock(&signal.mutex)
+		async.mutex_unlock(&signal.mutex)
 	}
 	for worker in state.workers {
 		finish_thread(worker)
@@ -398,7 +398,7 @@ run_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec) -> (winner: 
 plan_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec, tasks: []^Branch_Task, state: ^Race_State) -> (settled: bool, winner: int, output: Maybe([]byte), err: Error) {
 	runner := wf.runner
 	store := &runner.store
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	location, key := locate(wf, name)
 	existing := store.entries[key]
 	mark_visited(runner, key)
@@ -478,13 +478,13 @@ plan_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec, tasks: []^B
 start_race_branch :: proc(state: ^Race_State, task: ^Branch_Task) {
 	runner := task.parent.runner
 	{
-		sync.mutex_guard(&runner.lock)
+		async.mutex_guard(&runner.lock)
 		state.running += 1
 		task.output = nil
 		task.err = nil
 	}
 	worker := start_thread(branch_thread, task)
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	append(&state.workers, worker)
 }
 
@@ -497,7 +497,7 @@ finish_race_branch :: proc(task: ^Branch_Task) {
 		sync.atomic_add(&state.version, 1)
 		signal_broadcast(runner.signal)
 	}
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	state.running -= 1
 	status := find_branch(state.entry.kind.(Race_Record).branches, task.spec.name)
 	state.entry.dirty = true
@@ -544,7 +544,7 @@ finish_race_branch :: proc(task: ^Branch_Task) {
 @(private)
 conclude_race :: proc(wf: ^Workflow, name: string, specs: []Branch_Spec, tasks: []^Branch_Task, state: ^Race_State) -> (winner: int, output: Maybe([]byte), err: Error) {
 	runner := wf.runner
-	sync.mutex_guard(&runner.lock)
+	async.mutex_guard(&runner.lock)
 	if !state.has_winner && is_cancelled(&state.cancel) {
 		state.control = pick_control(state.control, Suspend{reason = .Evicted})
 	}

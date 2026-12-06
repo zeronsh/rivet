@@ -11,9 +11,11 @@ import "core:strconv"
 import "core:strings"
 import "core:sync"
 import "core:unicode/utf8"
+import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/bare"
 import "pkg:github.com/zeronsh/odinlibs/http"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Conn_Kind :: enum {
 	Connect,
@@ -83,10 +85,10 @@ disconnect :: proc(conn: ^Conn, reason := "") {
 	if reason != "" {
 		close.reason = reason
 	}
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_tunnel_locked(envoy, conn.key, close)
 	delete_key(&envoy.sockets, conn.key)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -122,10 +124,10 @@ socket_close :: proc(conn: ^Conn, code: u16 = 1000, reason := "") {
 	if reason != "" {
 		close.reason = reason
 	}
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_tunnel_locked(envoy, conn.key, close)
 	delete_key(&envoy.sockets, conn.key)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -206,18 +208,18 @@ close_conn_with :: proc(conn: ^Conn, code: u16, reason: string) {
 	}
 	conn.closed = true
 	envoy := conn.instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_tunnel_locked(envoy, conn.key, protocol.To_Rivet_Web_Socket_Close{code = code, reason = reason})
 	delete_key(&envoy.sockets, conn.key)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
 @(private)
 send_conn_frame :: proc(envoy: ^Envoy, key: Tunnel_Key, encoding: Encoding, frame: []byte) {
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	send_conn_frame_locked(envoy, key, encoding, frame)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -414,14 +416,14 @@ disconnect_all :: proc(instance: ^Instance, ctx: ^Context, reason: string) {
 @(private)
 reject_conn :: proc(conn: ^Conn, err: Remote_Error) {
 	envoy := conn.instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if conn.kind == .Connect {
 		send_conn_frame_locked(envoy, conn.key, conn.encoding, encode_error_frame(conn.encoding, err, nil, context.temp_allocator))
 	}
 	reason := strings.concatenate({err.group, ".", err.code}, context.temp_allocator)
 	send_tunnel_locked(envoy, conn.key, protocol.To_Rivet_Web_Socket_Close{code = 1011, reason = reason})
 	delete_key(&envoy.sockets, conn.key)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 	conn.closed = true
 }
@@ -431,10 +433,10 @@ run_socket_open :: proc(instance: ^Instance, job: Socket_Open_Job) {
 	conn := job.conn
 	envoy := instance.envoy
 	if !accepting(instance) {
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		send_tunnel_locked(envoy, conn.key, protocol.To_Rivet_Web_Socket_Close{code = 1013, reason = "Actor Stopping"})
 		delete_key(&envoy.sockets, conn.key)
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		wake(envoy)
 		free_conn(conn)
 		return
@@ -443,10 +445,10 @@ run_socket_open :: proc(instance: ^Instance, job: Socket_Open_Job) {
 		code: u16 = 1003 if setup.code == "unsupported_websocket_encoding" else 1011
 		// RivetKit 3.1.2 closes a rejected open with the error's `group.code`.
 		reason := strings.concatenate({setup.group, ".", setup.code}, context.temp_allocator)
-		sync.mutex_lock(&envoy.mutex)
+		async.mutex_lock(&envoy.mutex)
 		send_tunnel_locked(envoy, conn.key, protocol.To_Rivet_Web_Socket_Close{code = code, reason = reason})
 		delete_key(&envoy.sockets, conn.key)
-		sync.mutex_unlock(&envoy.mutex)
+		async.mutex_unlock(&envoy.mutex)
 		wake(envoy)
 		free_conn(conn)
 		return
@@ -627,10 +629,10 @@ invoke_action :: proc(instance: ^Instance, ctx: ^Context, name: string, args: []
 	dispatch: Dispatch
 	begin_dispatch(instance, ctx, &dispatch, timeout, "", reply)
 	output, err = entry.invoke(entry.handler, ctx, instance.vars, args, context.allocator)
-	if err == nil && instance.definition.hooks.on_before_action_response != nil && !sync.atomic_load(&dispatch.claimed) {
-		sync.mutex_lock(&instance.envoy.mutex)
-		dispatch.deadline_ms = now_ms() + i64(timeout)
-		sync.mutex_unlock(&instance.envoy.mutex)
+	if err == nil && instance.definition.hooks.on_before_action_response != nil && rearm(instance, &dispatch, timeout) {
+		// The hook gets a timeout of its own: the action's deadline is lifted, and another set.
+		async.deadline_end(dispatch.scope)
+		dispatch.scope = async.deadline_begin(time.time_add(time.now(), time.Duration(timeout) * time.Millisecond))
 		output, err = instance.definition.hooks.on_before_action_response(ctx, instance.vars, name, output)
 	}
 	owned = end_dispatch(instance, ctx, &dispatch)
@@ -640,6 +642,19 @@ invoke_action :: proc(instance: ^Instance, ctx: ^Context, name: string, args: []
 		}
 	}
 	return output, err, owned
+}
+
+// Gives a dispatch a fresh timeout, unless it has been answered for or its time is up.
+@(private)
+rearm :: proc(instance: ^Instance, dispatch: ^Dispatch, timeout: int) -> bool {
+	async.mutex_lock(&instance.envoy.mutex)
+	defer async.mutex_unlock(&instance.envoy.mutex)
+	now := now_ms()
+	if sync.atomic_load(&dispatch.claimed) || now >= dispatch.deadline_ms {
+		return false
+	}
+	dispatch.deadline_ms = now + i64(timeout)
+	return true
 }
 
 @(private)

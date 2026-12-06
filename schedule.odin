@@ -6,10 +6,10 @@ import "core:encoding/uuid"
 import "core:fmt"
 import "core:log"
 import "core:strings"
-import "core:sync"
 import "core:time"
 import "cron"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Schedule_Info :: struct {
 	id:     string,
@@ -298,14 +298,14 @@ validate_max_history :: proc(max_history: int) -> Error {
 
 @(private)
 zone_cache: struct {
-	mutex: sync.Mutex,
+	mutex: async.Mutex,
 	zones: map[string]^cron.Zone,
 }
 
 @(private)
 cached_zone :: proc(name: string) -> (zone: ^cron.Zone, err: Error) {
-	sync.mutex_lock(&zone_cache.mutex)
-	defer sync.mutex_unlock(&zone_cache.mutex)
+	async.mutex_lock(&zone_cache.mutex)
+	defer async.mutex_unlock(&zone_cache.mutex)
 	heap := runtime.heap_allocator()
 	if zone_cache.zones == nil {
 		zone_cache.zones = make(map[string]^cron.Zone, heap)
@@ -324,8 +324,8 @@ cached_zone :: proc(name: string) -> (zone: ^cron.Zone, err: Error) {
 
 @(private)
 schedule_raw :: proc(ctx: ^Context, action: string, at_ms: i64, args: []byte, allocator: runtime.Allocator) -> (id: string, err: Error) {
-	sync.recursive_mutex_lock(&ctx.instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&ctx.instance.db_mutex)
+	async.recursive_mutex_lock(&ctx.instance.db_mutex)
+	defer async.recursive_mutex_unlock(&ctx.instance.db_mutex)
 	ensure_schedule_capacity(ctx) or_return
 	id = uuid.to_string_allocated(uuid.generate_v4(), allocator)
 	sql_execute(ctx, "INSERT INTO _rivet_schedule_events (" + SCHEDULE_COLUMNS + ") VALUES (?, ?, ?, ?, ?, NULL, NULL, NULL, NULL, 0)", id, max(at_ms, 0), action, args, i64(KIND_AT), allocator = context.temp_allocator) or_return
@@ -353,8 +353,8 @@ load_recurring :: proc(ctx: ^Context, name: string) -> (row: Schedule_Row, found
 
 @(private)
 upsert_recurring :: proc(ctx: ^Context, name: string, exists: bool, trigger_at: i64, action: string, args: []byte, kind: i64, expression: Sql_Value, timezone: Sql_Value, interval_ms: Sql_Value, max_history: int) -> Error {
-	sync.recursive_mutex_lock(&ctx.instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&ctx.instance.db_mutex)
+	async.recursive_mutex_lock(&ctx.instance.db_mutex)
+	defer async.recursive_mutex_unlock(&ctx.instance.db_mutex)
 	if !exists {
 		ensure_schedule_capacity(ctx) or_return
 	}
@@ -391,8 +391,8 @@ RUN_WAKE_AT_KEY :: "run_wake_at"
 RUN_WAKE_AT_VERSION :: u16(1)
 
 set_run_wake_at :: proc(ctx: ^Context, wake_at: Maybe(i64)) -> Error {
-	sync.recursive_mutex_lock(&ctx.instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&ctx.instance.db_mutex)
+	async.recursive_mutex_lock(&ctx.instance.db_mutex)
+	defer async.recursive_mutex_unlock(&ctx.instance.db_mutex)
 	persist_run_wake_at(ctx, wake_at) or_return
 	return sync_alarm(ctx)
 }
@@ -411,9 +411,9 @@ load_run_wake_at :: proc(ctx: ^Context) -> Error {
 		}
 	}
 	instance := ctx.instance
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	instance.run_wake_at = wake_at
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	return nil
 }
 
@@ -428,9 +428,9 @@ persist_run_wake_at :: proc(ctx: ^Context, wake_at: Maybe(i64)) -> Error {
 	}
 	_ = sql_execute(ctx, "INSERT INTO _rivet_meta (key, value) VALUES (?, ?) ON CONFLICT (key) DO UPDATE SET value = excluded.value", RUN_WAKE_AT_KEY, payload, allocator = context.temp_allocator) or_return
 	instance := ctx.instance
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	instance.run_wake_at = value if has_value else 0
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	return nil
 }
 
@@ -440,16 +440,16 @@ consume_run_wake :: proc(instance: ^Instance) {
 		return
 	}
 	ctx := instance.ctx
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	sync.mutex_lock(&instance.envoy.mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	async.mutex_lock(&instance.envoy.mutex)
 	wake_at := instance.run_wake_at
-	sync.mutex_unlock(&instance.envoy.mutex)
+	async.mutex_unlock(&instance.envoy.mutex)
 	if wake_at == 0 || wake_at > now_ms() {
-		sync.recursive_mutex_unlock(&instance.db_mutex)
+		async.recursive_mutex_unlock(&instance.db_mutex)
 		return
 	}
 	err := persist_run_wake_at(&ctx, nil)
-	sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_unlock(&instance.db_mutex)
 	if err != nil {
 		log.errorf("rivet: %s %s failed to clear run wake: %s", ctx.name, ctx.actor_id, error_string(err))
 		return
@@ -463,12 +463,12 @@ sync_alarm :: proc(ctx: ^Context, force := false) -> Error {
 		next: Maybe(i64),
 	}
 	instance := ctx.instance
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	defer async.recursive_mutex_unlock(&instance.db_mutex)
 	row, _ := sql_query_one(ctx, Next, "SELECT MIN(trigger_at) AS next FROM _rivet_schedule_events", allocator = context.temp_allocator) or_return
 	next, has_next := row.next.?
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if wake_at := instance.run_wake_at; wake_at > 0 && (!has_next || wake_at < next) {
 		next, has_next = wake_at, true
 		row.next = wake_at
@@ -484,7 +484,7 @@ sync_alarm :: proc(ctx: ^Context, force := false) -> Error {
 		instance.alarm_ever_pushed = true
 		queue_event_locked(instance, protocol.Event_Actor_Set_Alarm{alarm_ts = row.next})
 	}
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 	inspector_schedules_changed(instance)
 	return nil
@@ -493,13 +493,13 @@ sync_alarm :: proc(ctx: ^Context, force := false) -> Error {
 @(private)
 clear_alarm :: proc(instance: ^Instance) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	if instance.alarm_ever_pushed {
 		instance.last_pushed_alarm = nil
 		queue_event_locked(instance, protocol.Event_Actor_Set_Alarm{alarm_ts = nil})
 	}
 	instance.alarm_at = 0
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -543,9 +543,9 @@ run_due_schedules :: proc(instance: ^Instance) {
 @(private)
 queue_alarm_event :: proc(instance: ^Instance, event: protocol.Event) {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	queue_event_locked(instance, event)
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
 }
 
@@ -560,9 +560,9 @@ MIN_SCHEDULED_ACTION_TIMEOUT_MARGIN_MS :: 5_000
 @(private)
 scheduled_action_timeout :: proc(instance: ^Instance) -> int {
 	envoy := instance.envoy
-	sync.mutex_lock(&envoy.mutex)
+	async.mutex_lock(&envoy.mutex)
 	ack_timeout := envoy.metadata.alarm_ack_timeout if envoy.has_metadata else 0
-	sync.mutex_unlock(&envoy.mutex)
+	async.mutex_unlock(&envoy.mutex)
 	return scheduled_action_limit(ack_timeout, instance.definition.options.action_timeout_ms)
 }
 

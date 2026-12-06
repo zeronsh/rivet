@@ -5,8 +5,8 @@ import "base:runtime"
 import "core:encoding/endian"
 import "core:reflect"
 import "core:strings"
-import "core:sync"
 import "protocol"
+import "pkg:github.com/zeronsh/odinlibs/async"
 
 Sql_Value :: union {
 	i64,
@@ -30,8 +30,8 @@ Statement :: struct {
 
 sql_exec :: proc(ctx: ^Context, sql: string) -> Error {
 	instance := ctx.instance
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	defer async.recursive_mutex_unlock(&instance.db_mutex)
 	request := protocol.To_Rivet_Sqlite_Exec_Request {
 		data = {namespace_id = instance.envoy.config.namespace, actor_id = instance.ctx.actor_id, generation = u64(instance.ctx.generation), sql = sql},
 	}
@@ -49,8 +49,8 @@ sql_exec :: proc(ctx: ^Context, sql: string) -> Error {
 
 sql_execute :: proc(ctx: ^Context, sql: string, params: ..Sql_Value, allocator := context.allocator) -> (result: Sql_Result, err: Error) {
 	instance := ctx.instance
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	defer async.recursive_mutex_unlock(&instance.db_mutex)
 	request := protocol.To_Rivet_Sqlite_Execute_Request {
 		data = {namespace_id = instance.envoy.config.namespace, actor_id = instance.ctx.actor_id, generation = u64(instance.ctx.generation), sql = sql},
 	}
@@ -87,8 +87,8 @@ sql_query_one :: proc(ctx: ^Context, $T: typeid, sql: string, params: ..Sql_Valu
 
 sql_batch :: proc(ctx: ^Context, statements: []Statement, allocator := context.allocator) -> (results: []Sql_Result, err: Error) {
 	instance := ctx.instance
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	defer async.recursive_mutex_unlock(&instance.db_mutex)
 	batch := make([]protocol.Sqlite_Batch_Statement, len(statements), context.temp_allocator)
 	for statement, index in statements {
 		batch[index].sql = statement.sql
@@ -120,8 +120,8 @@ sql_batch :: proc(ctx: ^Context, statements: []Statement, allocator := context.a
 
 sql_transaction :: proc(ctx: ^Context, body: proc(ctx: ^Context, data: $Data) -> Error, data: Data) -> Error {
 	instance := ctx.instance
-	sync.recursive_mutex_lock(&instance.db_mutex)
-	defer sync.recursive_mutex_unlock(&instance.db_mutex)
+	async.recursive_mutex_lock(&instance.db_mutex)
+	defer async.recursive_mutex_unlock(&instance.db_mutex)
 	depth := instance.transaction_depth
 	instance.transaction_depth += 1
 	defer instance.transaction_depth -= 1
