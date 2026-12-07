@@ -1026,7 +1026,10 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 			#partial switch message.opcode {
 			case .Binary:
 				virtual.arena_free_all(&frame_arena)
-				handle_frame(envoy, conn, message.data, virtual.arena_allocator(&frame_arena))
+				if !handle_frame(envoy, conn, message.data, virtual.arena_allocator(&frame_arena)) {
+					log.warn("rivet: connection lost")
+					return 0
+				}
 			case .Close:
 				code, reason := websocket.close_code(message)
 				log.warnf("rivet: engine closed connection %d %s", code, reason)
@@ -1262,13 +1265,15 @@ clear_unacked :: proc(instance: ^Instance) {
 	clear(&instance.unacked)
 }
 
+// false if an answer to the engine (a pong, an ack) could not be written: the connection is to be left, as a write that
+// failed may have sent part of its frame, and whatever were written after it would be read as the rest.
 @(private)
-handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocator: runtime.Allocator) {
+handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocator: runtime.Allocator) -> (written: bool) {
 	context.allocator = allocator
 	message: protocol.To_Envoy
 	if err := bare.unmarshal(data, &message, allocator); err != nil {
 		log.errorf("rivet: decode failed: %v", err)
-		return
+		return true
 	}
 	switch value in message {
 	case protocol.To_Envoy_Ping:
@@ -1276,7 +1281,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 			// A ping before Init is answered, but is not taken for the engine's word, as RivetKit's envoy does not.
 			envoy.last_contact_ms = mono_ms()
 		}
-		write_message(envoy, conn, protocol.To_Rivet_Pong{ts = value.ts})
+		return write_message(envoy, conn, protocol.To_Rivet_Pong{ts = value.ts})
 	case protocol.To_Envoy_Init:
 		async.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
@@ -1291,7 +1296,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		for command in value {
 			handle_command(envoy, command)
 		}
-		ack_commands(envoy, conn, value)
+		return ack_commands(envoy, conn, value)
 	case protocol.To_Envoy_Ack_Events:
 		acknowledge(envoy, value.last_event_checkpoints)
 	case protocol.To_Envoy_Kv_Response:
@@ -1314,6 +1319,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 	// One connection per node, so there is no engine to choose between: RivetKit's
 	// single-connection transport ignores the pre-connect the same way.
 	}
+	return true
 }
 
 @(private)
@@ -1426,9 +1432,9 @@ find_instance :: proc(envoy: ^Envoy, actor_id: string, generation: Maybe(u32)) -
 // as RivetKit's envoy does. The engine stops replaying acked commands on reconnect, and a 3.1.2
 // engine waits for a start's ack before it delivers a stop for that generation.
 @(private)
-ack_commands :: proc(envoy: ^Envoy, conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) {
+ack_commands :: proc(envoy: ^Envoy, conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) -> (written: bool) {
 	if len(commands) == 0 {
-		return
+		return true
 	}
 	highest := make([dynamic]protocol.Actor_Checkpoint, 0, len(commands), context.temp_allocator)
 	outer: for command in commands {
@@ -1441,7 +1447,7 @@ ack_commands :: proc(envoy: ^Envoy, conn: ^websocket.Conn, commands: protocol.To
 		}
 		append(&highest, checkpoint)
 	}
-	write_message(envoy, conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
+	return write_message(envoy, conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
 }
 
 @(private)
