@@ -572,6 +572,12 @@ run_socket_close :: proc(instance: ^Instance, job: Socket_Close_Job) {
 	if conn == nil {
 		return
 	}
+	if sync.atomic_load(&instance.abort) || phase_of(instance) == .Stopped {
+		// The actor is aborted, or lost (the engine has given it to another envoy): none of its user's code runs any
+		// more, and the connection is let go of without its hooks, as the instance is freed.
+		conn.closed = true
+		return
+	}
 	ctx := instance.ctx
 	ctx.conn = conn
 	if !conn.closed && conn.kind == .Raw {

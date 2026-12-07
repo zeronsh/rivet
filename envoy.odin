@@ -280,17 +280,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		if sync.atomic_load(&envoy.draining) && drain_without_engine(envoy) {
 			break
 		}
-		if lost_at := contact_deadline(envoy); lost_at != 0 && mono_ms() >= lost_at {
-			// The engine holds this envoy lost, and has given its actors to others or will: they stop here, and the
-			// envoy comes back under a new key, as one the engine has not seen.
-			lose_instances(envoy)
-			async.mutex_lock(&envoy.mutex)
-			delete(envoy.key, runtime.heap_allocator())
-			envoy.key = new_envoy_key()
-			state_new_key_locked(envoy)
-			envoy.last_contact_ms = 0
-			async.mutex_unlock(&envoy.mutex)
-		}
+		lose_if_lost(envoy)
 		conn, dial_err := connect_engine(envoy)
 		if dial_err == .Cancelled {
 			continue // let go of by connect_engine: the drain has nothing left to wait for
@@ -303,6 +293,9 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		connected_at := mono_ms()
 		retry_after := run_session(envoy, conn)
 		dial_close(conn)
+		// Lost first, if the session ended for that: the actors are aborted before what the connection's end has them do
+		// (a raw websocket's close) is queued, which they then do without their user's hooks.
+		lose_if_lost(envoy)
 		drop_session(envoy)
 		free_all(context.temp_allocator)
 		if envoy.terminal || sync.atomic_load(&envoy.finished) {
@@ -1087,6 +1080,23 @@ drop_session :: proc(envoy: ^Envoy) {
 		}
 	}
 	clear(&envoy.sockets)
+}
+
+// If the engine holds this envoy lost, and has given its actors to others or will, they stop here, and the envoy comes
+// back under a new key, as one the engine has not seen.
+@(private)
+lose_if_lost :: proc(envoy: ^Envoy) {
+	lost_at := contact_deadline(envoy)
+	if lost_at == 0 || mono_ms() < lost_at {
+		return
+	}
+	lose_instances(envoy)
+	async.mutex_lock(&envoy.mutex)
+	delete(envoy.key, runtime.heap_allocator())
+	envoy.key = new_envoy_key()
+	state_new_key_locked(envoy)
+	envoy.last_contact_ms = 0
+	async.mutex_unlock(&envoy.mutex)
 }
 
 // The engine holds this envoy lost: it has heard nothing from it for its lost threshold, and gives its actors to others.

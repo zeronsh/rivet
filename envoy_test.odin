@@ -2,6 +2,7 @@ package rivet
 
 import "base:runtime"
 import "core:bytes"
+import "core:crypto"
 import "core:crypto/legacy/sha1"
 import "core:encoding/base64"
 import "core:fmt"
@@ -42,6 +43,7 @@ Fake_Engine :: struct {
 	stop_on_sleep:   bool, // an actor's sleep intent is answered with a stop
 	no_ack:          bool, // events are not acknowledged
 	no_start:        bool, // no actor is started
+	open_socket:     bool, // once the actor runs, a raw websocket is opened to it
 	refuse_id:       string, // an event naming this actor has the fake end the connection, as an engine does one it cannot read
 	reports:         int, // events naming refuse_id
 
@@ -60,6 +62,7 @@ Fake_Engine :: struct {
 	stopped_at:      i64,
 	closed_at:       i64, // the envoy ended a connection
 	last_ping_at:    i64,
+	socket_open_at:  i64, // the envoy said the raw websocket open
 }
 
 @(private = "file")
@@ -326,6 +329,13 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 				switch _ in inner.state {
 				case protocol.Actor_State_Running:
 					f.running_at = now
+					if f.open_socket {
+						open := protocol.To_Envoy_Tunnel_Message {
+							message_id = {gateway_id = {1, 2, 3, 4}, request_id = {5, 6, 7, 8}},
+							message_kind = protocol.To_Envoy_Web_Socket_Open{actor_id = f.actor_id, actor_generation = 1, path = "/websocket"},
+						}
+						fake_send(peer, open)
+					}
 				case protocol.Actor_State_Stopped:
 					f.stopped_at = now
 				}
@@ -349,6 +359,12 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 			}
 			next_command^ += 1
 			fake_send(peer, protocol.To_Envoy_Commands([]protocol.Command_Wrapper{command}))
+		}
+	case protocol.To_Rivet_Tunnel_Message:
+		if _, open := value.message_kind.(protocol.To_Rivet_Web_Socket_Open); open {
+			sync.mutex_lock(&f.mutex)
+			f.socket_open_at = now
+			sync.mutex_unlock(&f.mutex)
 		}
 	case protocol.To_Rivet_Kv_Request:
 		data: protocol.Kv_Response_Data
@@ -500,6 +516,8 @@ served_start :: proc(s: ^Served) {
 		logger = {procedure = captured_log_proc, data = s.log, lowest_level = .Debug}
 	}
 	context.logger = logger
+	// The test runner's generator is seeded, not cryptographic, which what makes ids (a connection's) refuses.
+	context.random_generator = crypto.random_generator()
 	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Served) {
 		_ = async.run(proc(s: ^Served) {
 			task := async.go(serve, s.registry, s.config)
@@ -907,4 +925,43 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 	}
 	time.sleep(500 * time.Millisecond) // and for its runtime to wind down
 	thread.destroy(runner)
+}
+
+@(private = "file")
+lost_socket_hooks: int
+
+// A raw websocket open to an actor when the engine holds the envoy lost: the connection's end has the actor let the
+// websocket go, but the actor is lost (the engine has given it to another envoy), and none of its user's code runs any
+// more: not on_socket_close, nor on_disconnect. The close was queued before the actor was aborted, and ran the hooks.
+@(test)
+lost_actor_runs_no_socket_hooks :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 1_500, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	f.open_socket = true
+	sync.atomic_store(&lost_socket_hooks, 0)
+	registry: Registry
+	test_registry(&registry, {
+		on_websocket = proc(ctx: ^Context, vars: ^Drainer_Vars, conn: ^Conn) -> Error { return nil },
+		on_socket_close = proc(ctx: ^Context, vars: ^Drainer_Vars, conn: ^Conn, code: u16, reason: string) {
+			sync.atomic_add(&lost_socket_hooks, 1)
+		},
+		on_disconnect = proc(ctx: ^Context, vars: ^Drainer_Vars, conn: ^Conn) {
+			sync.atomic_add(&lost_socket_hooks, 1)
+		},
+	}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	opened := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.socket_open_at if f.alarm_acked_at != 0 else 0 }, 10_000)
+	testing.expect(t, opened != 0, "the actor runs, and takes a raw websocket")
+	fake_set_mode(f, .Silent)
+	closed := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.closed_at }, 4_000)
+	testing.expect(t, closed != 0, "the envoy leaves the silent connection, and loses the actor")
+	time.sleep(500 * time.Millisecond)
+	testing.expectf(t, sync.atomic_load(&lost_socket_hooks) == 0, "no socket hook runs on the lost actor: %d did", sync.atomic_load(&lost_socket_hooks))
+
+	returned := served_drain(&s, 3_000)
+	testing.expect(t, returned != 0, "serve returns")
 }
