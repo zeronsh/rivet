@@ -956,6 +956,76 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 }
 
 @(private = "file")
+unwatched_envoy: ^Envoy
+@(private = "file")
+unwatched_run_ended: i64
+
+// As serve_returns_without_a_handler_that_blocks_its_thread, with the handler on the very thread serve's task is on (its
+// runtime has one loop), which holds serve's task up as well: serve returns all the same, and SIGTERM and SIGINT are put
+// back as it does, rather than left to a drain no envoy will do, as the session put them back as it ended.
+@(test)
+serve_puts_the_signals_back_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		sync.atomic_store(&unwatched_envoy, task.ctx.instance.envoy)
+		async.sleep(60 * time.Second) // until the actor is aborted
+		time.sleep(4 * time.Second) // and then blocks its thread, serve's task's too
+		sync.atomic_store(&unwatched_run_ended, mono_ms())
+	}}, {})
+	defer test_registry_destroy(&registry)
+	captured := Captured_Log{text = make([dynamic]byte, runtime.heap_allocator())}
+	defer delete(captured.text)
+	Off_Task :: struct {
+		registry:    ^Registry,
+		config:      Config,
+		result:      Error,
+		returned_at: i64,
+	}
+	off := Off_Task{registry = &registry, config = test_config(f)}
+	sync.atomic_store(&serve_loops, 1)
+	runner: ^thread.Thread
+	{
+		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
+		runner = thread.create_and_start_with_poly_data(&off, proc(off: ^Off_Task) {
+			off.result = serve(off.registry, off.config) // off a task
+			sync.atomic_store(&off.returned_at, mono_ms())
+		}, context)
+	}
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	time.sleep(300 * time.Millisecond) // into the handler
+	sync.atomic_store(&serve_loops, 0)
+	envoy := sync.atomic_load(&unwatched_envoy)
+	watching, _, _ := signals_watching(envoy)
+	testing.expect(t, envoy != nil && watching, "a signal has the envoy drain while it serves")
+	closed := mono_ms()
+	fake_set_mode(f, .Close) // the engine ends the envoy, and serve with it
+	for until := closed + 3_500; sync.atomic_load(&off.returned_at) == 0 && mono_ms() < until; {
+		time.sleep(5 * time.Millisecond)
+	}
+	returned := sync.atomic_load(&off.returned_at)
+	testing.expectf(t, returned != 0 && returned - closed <= ACTOR_TASKS_GRACE_MS + 1_000, "serve returns: %d ms", returned - closed if returned != 0 else -1)
+	testing.expect(t, returned != 0 && sync.atomic_load(&unwatched_run_ended) == 0, "without the handler, still blocking")
+	result, is_transport := off.result.(Transport_Error)
+	testing.expectf(t, is_transport && result == .Timed_Out, "saying so: %v", off.result)
+	still_watching, installed, others := signals_watching(envoy)
+	testing.expect(t, !still_watching, "no signal has the envoy drain once serve has returned")
+	// Other tests serve at the same time, in this process: serve's handler is put back only once none does.
+	testing.expect(t, others > 0 || !installed, "SIGTERM is put back as it was before serve")
+
+	ended := false
+	for start := mono_ms(); !ended && mono_ms() - start < 10_000; {
+		ended = sync.atomic_load(&unwatched_run_ended) != 0
+		time.sleep(10 * time.Millisecond)
+	}
+	time.sleep(500 * time.Millisecond) // and for its runtime to wind down
+	thread.destroy(runner)
+}
+
+@(private = "file")
 lost_socket_hooks: int
 
 // A raw websocket open to an actor when the engine holds the envoy lost: the connection's end has the actor let the

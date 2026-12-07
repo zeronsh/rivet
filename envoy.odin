@@ -98,6 +98,10 @@ Serve_Run :: struct {
 	refs:       int,
 }
 
+// The loops serve's own runtime has: 0 for one per core. For tests, which have a handler on serve's own thread with one.
+@(private)
+serve_loops: int
+
 @(private)
 serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 	heap := runtime.heap_allocator()
@@ -116,7 +120,7 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 		runner = thread.create_and_start_with_poly_data(run, proc(run: ^Serve_Run) {
 			result, err := async.run(proc(run: ^Serve_Run) -> Error {
 				return serve_in_task(run.registry, run.config, run)
-			}, run)
+			}, run, async.Options{loops = sync.atomic_load(&serve_loops)})
 			run.result = result if err == nil else Transport_Error.Failed
 			sync.sema_post(&run.ended)
 			release(run)
@@ -190,7 +194,7 @@ serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> E
 		log.error("rivet: cannot watch for SIGTERM and SIGINT")
 		return .Failed
 	}
-	defer signals_unwatch(envoy) // before the envoy is freed, and as serve returns either way
+	defer signals_unwatch(envoy) // before the envoy is freed, should the session not have (it does as it ends)
 	// The engine's connection is kept on a thread of its own, as is the watch for signals (signals.odin): never held up
 	// by a handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of
 	// that loop. The actors' jobs and tasks are started in this runtime.
@@ -200,6 +204,9 @@ serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> E
 	session := thread.create_and_start_with_poly_data(envoy, proc(envoy: ^Envoy) {
 		async.use_runtime(envoy.runtime)
 		envoy.result = keep_session(envoy)
+		// The session has ended, and no signal has the envoy drain any more: its signals are put back now, as serve's
+		// task may be held up past serve's return (a handler blocking its thread), and the deferred call never come.
+		signals_unwatch(envoy)
 		if run := envoy.run; run != nil {
 			// Should serve's task be held up (a handler blocking its thread), serve_on_thread returns without it then.
 			sync.atomic_store(&run.give_up_at, mono_ms() + ACTOR_TASKS_GRACE_MS + 500)

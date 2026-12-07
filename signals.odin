@@ -112,6 +112,20 @@ signals_unwatch :: proc(envoy: ^Envoy) {
 	}
 }
 
+// Whether the envoy is among those a signal has drain, and whether serve's handler is SIGTERM's: for tests.
+@(private)
+signals_watching :: proc(envoy: ^Envoy) -> (watching: bool, handler_installed: bool, serving_now: int) {
+	w := &signal_watch
+	sync.mutex_lock(&w.mutex)
+	defer sync.mutex_unlock(&w.mutex)
+	for e in w.envoys {
+		watching ||= e == envoy
+	}
+	action: posix.sigaction_t
+	posix.sigaction(.SIGTERM, nil, &action)
+	return watching, action.sa_handler == on_terminate, len(w.envoys)
+}
+
 @(private = "file")
 watch_signals :: proc() {
 	w := &signal_watch
