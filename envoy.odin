@@ -362,6 +362,12 @@ connect_engine :: proc(envoy: ^Envoy) -> (conn: ^websocket.Conn, err: websocket.
 // One attempt to connect to the engine, on a thread of its own. It is the session's and the dialing thread's until both
 // have let go of it: once the session has (abandoned it), the dialing thread closes what it connected, and no longer
 // wakes the session, which may have ended. Everything in it is on the heap.
+//
+// An attempt abandoned (at the drain's deadline, or as the engine holds the envoy lost, after which the envoy takes a
+// new key) may still succeed later, under the key it was made with. What it connects is never used: the session holds
+// no reference to it, and the dialing thread closes it as soon as the handshake ends (dial_run), before a word of the
+// protocol is said on it (the session says the metadata first, and only on a connection it took): the engine sees a
+// connection under that key open and close before any message.
 @(private)
 Dial :: struct {
 	url:       string,
