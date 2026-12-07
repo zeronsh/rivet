@@ -54,6 +54,9 @@ serving: int // envoys serving
 
 @(private = "file")
 on_terminate :: proc "c" (signal: posix.Signal) {
+	// What it calls may set errno, which the code it interrupted may be about to read.
+	saved := posix.errno()
+	defer posix.errno(saved)
 	seen := sync.atomic_add(&signals_seen, 1)
 	if sync.atomic_load(&serving) > 0 {
 		now: posix.timespec
