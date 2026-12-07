@@ -1,0 +1,136 @@
+package rivet
+
+import "base:runtime"
+import "core:sync"
+import "core:sys/posix"
+import "core:thread"
+
+/*
+How serve hears SIGTERM and SIGINT. While any envoy serves, a handler of its own is installed for both, and the handlers
+there before are put back as the last one returns. The first signal has every envoy serving drain; a second one while
+they still serve ends the process at once, as the signal would without serve (its default action), for whoever will not
+wait for the drain.
+
+A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only a count
+and a pipe made once and never closed. A thread of its own, for the life of the process, waits on the pipe and has the
+envoys serving drain, under a lock each envoy is taken off under before it is freed.
+*/
+
+@(private = "file")
+Signal_Watch :: struct {
+	mutex:    sync.Mutex,
+	envoys:   [dynamic]^Envoy, // serving
+	pipe:     [2]posix.FD, // written to by the handler; never closed
+	watcher:  ^thread.Thread, // waits on the pipe, from the first serve on
+	previous: [2]proc "c" (_: posix.Signal), // SIGTERM's and SIGINT's handlers before serve's
+}
+
+@(private = "file")
+signal_watch: Signal_Watch
+
+// Atomic, as the handler reads and writes them.
+@(private = "file")
+signal_write_fd: i32 = -1 // the pipe's write end, once made
+@(private = "file")
+signals_seen: int // SIGTERM and SIGINT, as the handler counts them
+@(private = "file")
+signals_base: int // signals_seen as the first envoy of those serving began to
+@(private = "file")
+serving: int // envoys serving
+
+@(private = "file")
+on_terminate :: proc "c" (signal: posix.Signal) {
+	seen := sync.atomic_add(&signals_seen, 1)
+	if sync.atomic_load(&serving) > 0 && seen > sync.atomic_load(&signals_base) {
+		// A second signal: the process ends now, as the signal ends it by default (on return, as it is blocked while its
+		// handler runs).
+		posix.signal(signal, auto_cast posix.SIG_DFL)
+		posix.raise(signal)
+		return
+	}
+	if fd := posix.FD(sync.atomic_load(&signal_write_fd)); fd >= 0 {
+		byte_value := u8(1)
+		posix.write(fd, &byte_value, 1)
+	}
+}
+
+// Has the envoy drain on the next SIGTERM or SIGINT, until signals_unwatch: false, and said, if it cannot.
+@(private)
+signals_watch :: proc(envoy: ^Envoy) -> bool {
+	w := &signal_watch
+	sync.mutex_lock(&w.mutex)
+	defer sync.mutex_unlock(&w.mutex)
+	if w.watcher == nil {
+		if posix.pipe(&w.pipe) != .OK {
+			return false
+		}
+		for fd in w.pipe {
+			posix.fcntl(fd, .SETFL, posix.O_NONBLOCK)
+			posix.fcntl(fd, .SETFD, posix.FD_CLOEXEC)
+		}
+		// The thread is the process's, not the caller's: nothing of the caller's context is its.
+		context = runtime.default_context()
+		w.watcher = thread.create_and_start(watch_signals, context)
+		if w.watcher == nil {
+			posix.close(w.pipe[0])
+			posix.close(w.pipe[1])
+			return false
+		}
+		w.envoys = make([dynamic]^Envoy, runtime.heap_allocator())
+		sync.atomic_store(&signal_write_fd, i32(w.pipe[1]))
+	}
+	envoy.signal_base = sync.atomic_load(&signals_seen)
+	if len(w.envoys) == 0 {
+		sync.atomic_store(&signals_base, envoy.signal_base)
+		w.previous[0] = posix.signal(.SIGTERM, on_terminate)
+		w.previous[1] = posix.signal(.SIGINT, on_terminate)
+	}
+	append(&w.envoys, envoy)
+	sync.atomic_add(&serving, 1)
+	return true
+}
+
+// No signal has the envoy drain any more, and nothing of it is touched for one: before it is freed. The last one serving
+// puts back the handlers there were before.
+@(private)
+signals_unwatch :: proc(envoy: ^Envoy) {
+	w := &signal_watch
+	sync.mutex_lock(&w.mutex)
+	defer sync.mutex_unlock(&w.mutex)
+	removed := false
+	for e, i in w.envoys {
+		if e == envoy {
+			unordered_remove(&w.envoys, i)
+			sync.atomic_sub(&serving, 1)
+			removed = true
+			break
+		}
+	}
+	if removed && len(w.envoys) == 0 {
+		posix.signal(.SIGTERM, w.previous[0])
+		posix.signal(.SIGINT, w.previous[1])
+	}
+}
+
+@(private = "file")
+watch_signals :: proc() {
+	w := &signal_watch
+	for {
+		fds := [1]posix.pollfd{{fd = w.pipe[0], events = {.IN}}}
+		if posix.poll(raw_data(fds[:]), 1, -1) < 0 && posix.errno() != .EINTR {
+			continue
+		}
+		buffer: [64]byte
+		for posix.read(w.pipe[0], raw_data(buffer[:]), len(buffer)) > 0 {
+		}
+		seen := sync.atomic_load(&signals_seen)
+		sync.mutex_lock(&w.mutex)
+		for envoy in w.envoys {
+			if seen > envoy.signal_base {
+				sync.atomic_store(&envoy.draining, true)
+				wake(envoy)
+			}
+		}
+		sync.mutex_unlock(&w.mutex)
+	}
+}

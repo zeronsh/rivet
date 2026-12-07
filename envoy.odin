@@ -13,7 +13,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/bare"
@@ -65,7 +64,8 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 
 // Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: the drain lasts no
 // longer than the engine's drain period and stop threshold (30 s unless set) from when it is told to stop, and with the
-// engine out of reach it waits for it until then, and ends without it. Every actor's jobs and tasks run as async tasks:
+// engine out of reach it waits for it until then, and ends without it. A second signal during the drain ends the process
+// at once; once serve has returned, the signals do what they did before it (signals.odin). Every actor's jobs and tasks run as async tasks:
 // called off a task, it starts a runtime for them (async.run), and returns once everything in it has ended.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !async.in_task() {
@@ -108,40 +108,24 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		return .Failed
 	}
 	defer session_wait_destroy(&envoy.waiter)
-	if posix.pipe(&envoy.signals) != .OK {
+	if !signals_watch(envoy) {
+		log.error("rivet: cannot watch for SIGTERM and SIGINT")
 		return .Failed
 	}
-	defer {
-		posix.close(envoy.signals[0])
-		posix.close(envoy.signals[1])
-	}
-	posix.fcntl(envoy.signals[0], .SETFL, posix.O_NONBLOCK)
-	posix.fcntl(envoy.signals[1], .SETFL, posix.O_NONBLOCK)
-
-	active_envoy = envoy
-	posix.signal(.SIGTERM, on_terminate)
-	posix.signal(.SIGINT, on_terminate)
-	// The engine's connection is kept on a thread of its own, as is the watch on the signal pipe: never held up by a
-	// handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of that
-	// loop. The actors' jobs and tasks are started in this runtime.
+	defer signals_unwatch(envoy) // before the envoy is freed
+	// The engine's connection is kept on a thread of its own, as is the watch for signals (signals.odin): never held up
+	// by a handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of
+	// that loop. The actors' jobs and tasks are started in this runtime.
 	envoy.runtime = async.this_runtime()
 	// The runtime is driven from that thread, which every wait in it may be ended by: none is a deadlock.
 	async.woken_by_thread()
-	signals := thread.create_and_start_with_poly_data(envoy, watch_signals, context)
 	session := thread.create_and_start_with_poly_data(envoy, proc(envoy: ^Envoy) {
 		async.use_runtime(envoy.runtime)
 		envoy.result = keep_session(envoy)
 		async.thread_end()
 		async.sema_post(&envoy.session_done)
 	}, context)
-	if signals == nil || session == nil {
-		sync.atomic_store(&envoy.finished, true)
-		stop_watching_signals(envoy, signals)
-		if session != nil {
-			async.shield()
-			async.sema_wait(&envoy.session_done)
-			thread.destroy(session)
-		}
+	if session == nil {
 		end_actors(envoy)
 		return .Failed
 	}
@@ -153,7 +137,6 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		async.sema_wait(&envoy.session_done)
 	}
 	thread.destroy(session) // joins it: it has posted already
-	stop_watching_signals(envoy, signals)
 	end_actors(envoy)
 	return envoy.result
 }
@@ -405,30 +388,6 @@ dial_close :: proc(conn: ^websocket.Conn) {
 	websocket.destroy(conn)
 }
 
-// A signal handler can only write to a pipe: a thread waits on it, and wakes the session for it, until told to stop.
-@(private)
-watch_signals :: proc(envoy: ^Envoy) {
-	for !sync.atomic_load(&envoy.signals_stop) {
-		fds := [1]posix.pollfd{{fd = envoy.signals[0], events = {.IN}}}
-		if posix.poll(raw_data(fds[:]), 1, -1) < 0 && posix.errno() != .EINTR {
-			return
-		}
-		drain_pipe(envoy.signals[0])
-		wake(envoy)
-	}
-}
-
-@(private)
-stop_watching_signals :: proc(envoy: ^Envoy, watcher: ^thread.Thread) {
-	if watcher == nil {
-		return
-	}
-	sync.atomic_store(&envoy.signals_stop, true)
-	byte_value := u8(1)
-	posix.write(envoy.signals[1], &byte_value, 1)
-	thread.destroy(watcher) // joins it
-}
-
 @(private)
 Phase :: enum {
 	Starting,
@@ -450,8 +409,7 @@ Envoy :: struct {
 	config:          Config,
 	key:             string,
 	waiter:          Session_Wait, // the session's: the engine's socket, wakes, timers
-	signals:         [2]posix.FD, // a pipe, written to by the signal handler
-	signals_stop:    bool, // tells the thread watching the pipe to stop
+	signal_base:     int, // signals seen as it began to serve: one more has it drain (signals.odin)
 	runtime:         async.Runtime_Handle, // serve's: where the session thread starts the actors' jobs
 	session_done:    async.Sema, // posted by the session thread as it ends
 	result:          Error, // what the session thread ended with
@@ -683,20 +641,6 @@ Alarm_Job :: struct {
 @(private)
 Closure_Job :: struct {
 	call: Closure_Call,
-}
-
-@(private)
-active_envoy: ^Envoy
-
-@(private)
-on_terminate :: proc "c" (signal: posix.Signal) {
-	envoy := active_envoy
-	if envoy == nil {
-		return
-	}
-	sync.atomic_store(&envoy.draining, true)
-	byte_value := u8(1)
-	posix.write(envoy.signals[1], &byte_value, 1)
 }
 
 // The wall clock, in Unix milliseconds: for what is said in the engine's time (an alarm, a schedule) and for an actor's
@@ -943,13 +887,6 @@ close_retry_after :: proc(envoy: ^Envoy, reason: string) -> int {
 		}
 	}
 	return 0
-}
-
-@(private)
-drain_pipe :: proc(fd: posix.FD) {
-	buffer: [64]byte
-	for posix.read(fd, raw_data(buffer[:]), len(buffer)) > 0 {
-	}
 }
 
 @(private)
