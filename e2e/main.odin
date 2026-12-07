@@ -798,9 +798,37 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 	env := make([dynamic]string, context.temp_allocator)
 	append(&env, ..environment)
 	append(&env, "RIVET_PROBE_ROLE=host", fmt.tprintf("RIVET_ENVOY_STATE=%s", state))
-	host :: proc(env: []string) -> (os.Process, bool) {
-		process, err := os.process_start({command = {os.args[0]}, env = env, stdout = os.stdout, stderr = os.stderr})
+	// Each host's output goes to a file of its own, which the probe reads what it did from.
+	host :: proc(env: []string, output: string) -> (os.Process, bool) {
+		file, create_err := os.create(output)
+		if create_err != nil {
+			return {}, false
+		}
+		defer os.close(file)
+		process, err := os.process_start({command = {os.args[0]}, env = env, stdout = file, stderr = file})
 		return process, err == nil
+	}
+	// Waits for a host to say something, for as long as `within`.
+	said :: proc(output: string, what: string, within: time.Duration) -> (took: time.Duration, ok: bool) {
+		start := time.tick_now()
+		for {
+			text, _ := os.read_entire_file(output, context.temp_allocator)
+			if strings.contains(string(text), what) {
+				return time.tick_since(start), true
+			}
+			if time.tick_since(start) >= within {
+				return time.tick_since(start), false
+			}
+			time.sleep(20 * time.Millisecond)
+		}
+	}
+	outputs := [3]string{fmt.tprintf("%s.host1", state), fmt.tprintf("%s.host2", state), fmt.tprintf("%s.host3", state)}
+	clean_up :: proc(state: string, outputs: []string) {
+		_ = os.remove(state)
+		_ = os.remove(fmt.tprintf("%s.lock", state))
+		for output in outputs {
+			_ = os.remove(output)
+		}
 	}
 	answered :: proc(handle: rivet.Handle(Probe, Probe_Input, Probe_Params), within: time.Duration) -> (result: Stats, took: time.Duration, ok: bool) {
 		start := time.tick_now()
@@ -814,11 +842,10 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 		return {}, time.tick_since(start), false
 	}
 
-	first, first_started := host(env[:])
+	first, first_started := host(env[:], outputs[0])
 	check("a host process starts", first_started)
 	if !first_started {
-		_ = os.remove(state)
-		_ = os.remove(fmt.tprintf("%s.lock", state))
+		clean_up(state, outputs[:])
 		fmt.printfln("%d failures", failures)
 		os.exit(1)
 	}
@@ -831,17 +858,23 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 
 	_ = os.process_kill(first) // SIGKILL
 	_, _ = os.process_wait(first)
-	second, second_started := host(env[:])
+	second, second_started := host(env[:], outputs[1])
 	check("a second host process starts with the same state file", second_started)
-	after, took, back := answered(handle, 60 * time.Second)
-	fmt.printfln("     the actor answered from the next process %v after it started", took)
-	check("the killed host's actor answers from the next process within 5 s", back && took < 5 * time.Second, took)
+	// The takeover itself: the next process reports the generation the killed one hosted stopped, the engine
+	// acknowledges the report, and the actor answers from the next process at once after. A report lost or not taken
+	// leaves the actor to the engine's own timeouts (6 s and more), and fails here.
+	took_report, reported := said(outputs[1], "rivet: the engine took the report that actor", 5 * time.Second)
+	fmt.printfln("     the next process's report of the killed one's actor was taken %v after it started", took_report)
+	check("the next process reports the killed host's actor stopped, and the engine takes the report, within 5 s", reported, took_report)
+	after, took, back := answered(handle, 1 * time.Second if reported else 60 * time.Second)
+	fmt.printfln("     the actor answered from the next process %v after that", took)
+	check("the killed host's actor answers from the next process within 1 s of that", back && reported && took < time.Second, took)
 	check("it was started again there, and kept what it had", after.creates == 1 && after.wakes == 2 && after.label == "kept", after)
 	again, again_err := rivet.call(handle, sql_probe, {id = 2, label = "after the kill", score = 1})
 	check("its SQLite has what the first host wrote", again_err == nil && again.rows == 2 && again.total == 3.5, again)
 
 	// Two processes under one key would each be taken for the other: a third, given the file the second holds, refuses.
-	third, third_started := host(env[:])
+	third, third_started := host(env[:], outputs[2])
 	if third_started {
 		third_state, wait_err := os.process_wait(third, 10 * time.Second)
 		check("a process given a state file another holds refuses to start", wait_err == nil && third_state.exited && third_state.exit_code != 0, third_state)
@@ -853,8 +886,13 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 
 	_ = os.process_terminate(second)
 	_, _ = os.process_wait(second)
-	_ = os.remove(state)
-	_ = os.remove(fmt.tprintf("%s.lock", state))
+	if failures > 0 {
+		for output, index in outputs {
+			text, _ := os.read_entire_file(output, context.temp_allocator)
+			fmt.printfln("----- host %d's output\n%s", index + 1, string(text))
+		}
+	}
+	clean_up(state, outputs[:])
 	fmt.printfln("%d failures", failures)
 	os.exit(1 if failures > 0 else 0)
 }

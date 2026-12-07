@@ -119,7 +119,7 @@ The probes host their own actors and check them live against the engine: 50 chec
 $ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh
 ```
 
-`RIVET_PROBE_SCENARIO=crash-takeover ./sdk-probe` hosts the probe's actors in a process of its own with a state file, kills it (SIGKILL), starts another with the file, and checks that the actor answers from it within 5 s, with its SQLite intact, and that a third process given the held file refuses to start. Against the default engine: 0.1 to 2.2 s, where without the file it is about 46 s.
+`RIVET_PROBE_SCENARIO=crash-takeover ./sdk-probe` hosts the probe's actors in a process of its own with a state file, kills it (SIGKILL), starts another with the file, and checks that the new process reports the killed one's actor stopped and the engine takes the report (within 5 s; it takes about 20 ms), that the actor answers from it within 1 s of that (10 to 25 ms), with its SQLite intact, and that a third process given the held file refuses to start. Without the file the actor answers after about 46 s; with the file but no report, not within a minute.
 
 opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
 
