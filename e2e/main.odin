@@ -818,6 +818,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 	check("a host process starts", first_started)
 	if !first_started {
 		_ = os.remove(state)
+		_ = os.remove(fmt.tprintf("%s.lock", state))
 		fmt.printfln("%d failures", failures)
 		os.exit(1)
 	}
@@ -853,6 +854,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 	_ = os.process_terminate(second)
 	_, _ = os.process_wait(second)
 	_ = os.remove(state)
+	_ = os.remove(fmt.tprintf("%s.lock", state))
 	fmt.printfln("%d failures", failures)
 	os.exit(1 if failures > 0 else 0)
 }

@@ -3,6 +3,7 @@ package rivet
 import "base:runtime"
 import "core:container/queue"
 import "core:encoding/uuid"
+import "core:crypto"
 import "core:fmt"
 import "core:log"
 import "core:math/rand"
@@ -78,10 +79,11 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	defer free(envoy, heap)
 	envoy.registry = registry
 	envoy.config = config
-	if !state_open(envoy) {
+	opened := state_open(envoy)
+	defer state_close(envoy)
+	if !opened {
 		return .Failed
 	}
-	defer state_close(envoy)
 	envoy.metadata = {envoy_lost_threshold = 40_000, actor_stop_threshold = 30_000}
 	envoy.instances = make(map[string]^Instance, heap)
 	envoy.live = make(map[u64]^Instance, heap)
@@ -160,9 +162,11 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 	for !sync.atomic_load(&envoy.finished) {
 		if envoy.last_contact_ms > 0 && now_ms() - envoy.last_contact_ms > envoy.metadata.envoy_lost_threshold {
 			lose_instances(envoy)
+			async.mutex_lock(&envoy.mutex)
 			delete(envoy.key)
 			envoy.key = new_envoy_key()
-			envoy.state.seen = {} // written again, with the new key
+			state_new_key_locked(envoy)
+			async.mutex_unlock(&envoy.mutex)
 		}
 		conn, dial_err := websocket.dial(connect_url(envoy, context.temp_allocator), {protocols = connect_protocols(envoy, context.temp_allocator)})
 		if dial_err != nil {
@@ -489,6 +493,7 @@ now_ms :: proc() -> i64 {
 
 @(private)
 new_envoy_key :: proc() -> string {
+	context.random_generator = crypto.random_generator() // whatever the caller's context has
 	return uuid.to_string_allocated(uuid.generate_v4(), runtime.heap_allocator())
 }
 
@@ -712,6 +717,7 @@ drop_session :: proc(envoy: ^Envoy) {
 		async.sema_post(&pending.done)
 	}
 	clear(&envoy.pending)
+	state_session_lost_locked(envoy)
 	for frame in envoy.outbox {
 		delete(frame, runtime.heap_allocator())
 	}
@@ -834,6 +840,7 @@ acknowledge :: proc(envoy: ^Envoy, checkpoints: []protocol.Actor_Checkpoint) {
 	async.mutex_lock(&envoy.mutex)
 	defer async.mutex_unlock(&envoy.mutex)
 	for checkpoint in checkpoints {
+		state_acknowledged_locked(envoy, checkpoint)
 		for _, instance in envoy.live {
 			if instance.ctx.actor_id != checkpoint.actor_id || instance.ctx.generation != checkpoint.generation {
 				continue
@@ -950,6 +957,12 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 		}
 		async.mutex_lock(&envoy.mutex)
 		defer async.mutex_unlock(&envoy.mutex)
+		if state_below_floor_locked(envoy, checkpoint.actor_id, checkpoint.generation) {
+			// A start replayed for a generation this envoy reported stopped (the process before this one hosted it), or
+			// an older one: that generation has ended, and the engine knows it. As RivetKit's envoy drops it.
+			log.infof("rivet: dropped a start of actor %s generation %d, reported stopped", checkpoint.actor_id, checkpoint.generation)
+			return
+		}
 		if existing, exists := envoy.instances[checkpoint.actor_id]; exists {
 			if existing.ctx.generation >= checkpoint.generation {
 				return
@@ -1245,6 +1258,7 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	if draining && !sweeping {
 		next_ms = min(next_ms, envoy.drain_sweep_at)
 	}
+	next_ms = state_expire_orphans_locked(envoy, now, next_ms)
 
 	for _, instance in envoy.instances {
 		if instance.phase == .Stopped {
