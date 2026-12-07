@@ -571,3 +571,29 @@ drain_at_its_deadline_ends_the_actors_tasks_before_serve_returns :: proc(t: ^tes
 	testing.expectf(t, returned != 0 && returned - drain_at <= 1_000 + 500, "the drain ends by its deadline, 1000 ms: %d ms", returned - drain_at if returned != 0 else -1)
 	testing.expect(t, sync.atomic_load(&long_run_ended), "the actor's run handler ended before serve returned")
 }
+
+// Told to stop while the engine takes connections and never answers them, the envoy ends by the drain's deadline,
+// counted from when it was told to stop: an attempt to connect under way then is not waited for past it (it was, for as
+// long as an attempt may take, 30 s).
+@(test)
+drain_ends_by_its_deadline_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_500})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	fake_set_mode(f, .Hold)
+	held := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return i64(len(f.held)) }, 5_000)
+	testing.expect(t, held != 0, "the envoy's next attempt to connect is held")
+
+	drain_at := now_ms()
+	returned := served_drain(&s, 10_000)
+	testing.expectf(t, returned != 0 && returned - drain_at <= 1_500 + 500, "the drain ends by its deadline, 1500 ms: %d ms", returned - drain_at if returned != 0 else -1)
+	testing.expectf(t, s.result == nil, "serve returns no error: %v", s.result)
+}

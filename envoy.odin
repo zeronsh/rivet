@@ -63,11 +63,10 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 	return config, true
 }
 
-// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: with the engine out of
-// reach, the drain waits for it as long as one lasts (the engine's drain period and stop threshold, 30 s unless set),
-// and ends without it. Every actor's jobs
-// and tasks run as async tasks: called off a task, it starts a runtime for them (async.run), and returns once
-// everything in it has ended.
+// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: the drain lasts no
+// longer than the engine's drain period and stop threshold (30 s unless set) from when it is told to stop, and with the
+// engine out of reach it waits for it until then, and ends without it. Every actor's jobs and tasks run as async tasks:
+// called off a task, it starts a runtime for them (async.run), and returns once everything in it has ended.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !async.in_task() {
 		result, err := async.run(serve, registry, config)
@@ -220,7 +219,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 			state_new_key_locked(envoy)
 			async.mutex_unlock(&envoy.mutex)
 		}
-		conn, dial_err := websocket.dial(connect_url(envoy, context.temp_allocator), {protocols = connect_protocols(envoy, context.temp_allocator)})
+		conn, dial_err := connect_engine(envoy)
 		if dial_err != nil {
 			log.warnf("rivet: connect failed: %v", dial_err)
 			backoff(envoy, &attempt, 0)
@@ -228,7 +227,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		}
 		connected_at := now_ms()
 		retry_after := run_session(envoy, conn)
-		websocket.destroy(conn)
+		dial_close(conn)
 		drop_session(envoy)
 		free_all(context.temp_allocator)
 		if envoy.terminal || sync.atomic_load(&envoy.finished) {
@@ -245,6 +244,149 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		return .Failed
 	}
 	return nil
+}
+
+// How long one attempt to connect may take, as long as RivetKit's envoy gives one.
+@(private)
+CONNECT_TIMEOUT :: 30 * time.Second
+
+// Connects to the engine. The attempt is made on a thread of its own (Dial), which this one waits for as a drain allows:
+// told to stop meanwhile (a signal wakes it), the drain begins at once, and the attempt is waited for no longer than its
+// deadline, rather than for as long as it takes (up to CONNECT_TIMEOUT, against an engine that takes the connection and
+// never answers).
+@(private)
+connect_engine :: proc(envoy: ^Envoy) -> (conn: ^websocket.Conn, err: websocket.Error) {
+	d := dial_start(envoy)
+	if d == nil {
+		return nil, .Connect_Failed
+	}
+	for {
+		if conn, err, ended := dial_take(d); ended {
+			return conn, err
+		}
+		limit: i64 // when this thread stops waiting for the attempt: 0 for no sooner than it ends
+		now := now_ms()
+		if sync.atomic_load(&envoy.draining) {
+			async.mutex_lock(&envoy.mutex)
+			drain_unreached_locked(envoy, now)
+			limit = envoy.drain_deadline
+			async.mutex_unlock(&envoy.mutex)
+		}
+		if limit != 0 && now >= limit {
+			dial_abandon(d)
+			return nil, .Timed_Out
+		}
+		// Woken as the attempt ends, by a signal, or by a job's message (which waits for the connection).
+		session_sleep(&envoy.waiter, int(limit - now) if limit != 0 else -1)
+	}
+}
+
+// One attempt to connect to the engine, on a thread of its own. It is the session's and the dialing thread's until both
+// have let go of it: once the session has (abandoned it), the dialing thread closes what it connected, and no longer
+// wakes the session, which may have ended. Everything in it is on the heap.
+@(private)
+Dial :: struct {
+	url:       string,
+	protocols: []string,
+	waiter:    ^Session_Wait, // the session's, woken as the attempt ends
+	mutex:     sync.Mutex,
+	ended:     bool,
+	abandoned: bool,
+	conn:      ^websocket.Conn,
+	err:       websocket.Error,
+	refs:      int,
+}
+
+@(private)
+dial_start :: proc(envoy: ^Envoy) -> ^Dial {
+	heap := runtime.heap_allocator()
+	d := new(Dial, heap)
+	d.url = connect_url(envoy, heap)
+	protocols := connect_protocols(envoy, context.temp_allocator)
+	d.protocols = make([]string, len(protocols), heap)
+	for protocol, i in protocols {
+		d.protocols[i] = strings.clone(protocol, heap)
+	}
+	d.waiter = &envoy.waiter
+	d.refs = 2
+	// The thread frees itself, maybe after serve has returned: nothing of the caller's context (its allocator, its
+	// logger) is the thread's.
+	context = runtime.default_context()
+	if thread.create_and_start_with_poly_data(d, dial_run, context, self_cleanup = true) == nil {
+		d.refs = 1
+		dial_release(d)
+		return nil
+	}
+	return d
+}
+
+@(private)
+dial_run :: proc(d: ^Dial) {
+	context.allocator = runtime.heap_allocator()
+	async.timeout(CONNECT_TIMEOUT) // the whole attempt's, which dial's timeout is each step's
+	conn, err := websocket.dial(d.url, {protocols = d.protocols, timeout_ms = int(CONNECT_TIMEOUT / time.Millisecond)})
+	if err != nil {
+		conn = nil // dial has destroyed it, but may still return it (odinlibs v0.2.4)
+	}
+	async.thread_end()
+	sync.mutex_lock(&d.mutex)
+	d.conn, d.err, d.ended = conn, err, true
+	abandoned := d.abandoned
+	if !abandoned {
+		session_wake(d.waiter)
+	}
+	sync.mutex_unlock(&d.mutex)
+	if abandoned {
+		dial_close(conn)
+	}
+	dial_release(d)
+}
+
+// The attempt's connection, or why there is none, once it has ended; the session has let go of it then.
+@(private)
+dial_take :: proc(d: ^Dial) -> (conn: ^websocket.Conn, err: websocket.Error, ended: bool) {
+	sync.mutex_lock(&d.mutex)
+	conn, err, ended = d.conn, d.err, d.ended
+	sync.mutex_unlock(&d.mutex)
+	if ended {
+		dial_release(d)
+	}
+	return
+}
+
+// The session lets go of the attempt without waiting for it to end.
+@(private)
+dial_abandon :: proc(d: ^Dial) {
+	sync.mutex_lock(&d.mutex)
+	d.abandoned = true
+	conn := d.conn if d.ended else nil
+	sync.mutex_unlock(&d.mutex)
+	dial_close(conn)
+	dial_release(d)
+}
+
+@(private)
+dial_release :: proc(d: ^Dial) {
+	if sync.atomic_sub(&d.refs, 1) != 1 {
+		return
+	}
+	heap := runtime.heap_allocator()
+	delete(d.url, heap)
+	for protocol in d.protocols {
+		delete(protocol, heap)
+	}
+	delete(d.protocols, heap)
+	free(d, heap)
+}
+
+// Closes a connection a Dial made, which is on the heap.
+@(private)
+dial_close :: proc(conn: ^websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	context.allocator = runtime.heap_allocator()
+	websocket.destroy(conn)
 }
 
 // A signal handler can only write to a pipe: a thread waits on it, and wakes the session for it, until told to stop.
@@ -315,8 +457,9 @@ Envoy :: struct {
 	draining:        bool,
 	finished:        bool,
 	stopping_sent:   bool,
-	drain_deadline:  i64,
+	drain_deadline:  i64, // set as the drain begins (begin_drain_locked), on the session's thread
 	drain_sweep_at:  i64,
+	drain_unreachable_said: bool,
 	terminal:        bool,
 	state:           Envoy_State, // state.odin's
 }
@@ -614,10 +757,11 @@ backoff :: proc(envoy: ^Envoy, attempt: ^int, retry_after_ms: int) {
 	}
 }
 
-// Draining while the engine is out of reach: it is what stops the actors, so the envoy waits for it as long as a
-// drain would last, trying to connect meanwhile, and then ends without it (at once if it hosts nothing). The actors it
-// still hosts are aborted, and stay in the state file, if there is one, for the next process to report stopped. True
-// once it ends. Called on the session's thread, between connections.
+// Draining while the engine is out of reach: it is what stops the actors, so the envoy waits for it until the drain's
+// deadline (the drain period and the stop threshold from when it was told to stop), trying to connect meanwhile, each
+// attempt waited for no longer than that, and then ends without it (at once if it hosts nothing). The actors it still
+// hosts are aborted, and stay in the state file, if there is one, for the next process to report stopped. True once it
+// ends. Called on the session's thread, between connections.
 @(private)
 drain_without_engine :: proc(envoy: ^Envoy) -> bool {
 	now := now_ms()
@@ -627,10 +771,7 @@ drain_without_engine :: proc(envoy: ^Envoy) -> bool {
 		sync.atomic_store(&envoy.finished, true)
 		return true
 	}
-	if envoy.drain_deadline == 0 {
-		begin_drain_locked(envoy, now)
-		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", envoy.drain_deadline - now)
-	}
+	drain_unreached_locked(envoy, now)
 	if now <= envoy.drain_deadline {
 		return false
 	}
@@ -641,6 +782,16 @@ drain_without_engine :: proc(envoy: ^Envoy) -> bool {
 	}
 	sync.atomic_store(&envoy.finished, true)
 	return true
+}
+
+// Begins the drain, or goes on with it, without the engine, and says so once.
+@(private)
+drain_unreached_locked :: proc(envoy: ^Envoy, now: i64) {
+	begin_drain_locked(envoy, now)
+	if !envoy.drain_unreachable_said {
+		envoy.drain_unreachable_said = true
+		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", max(envoy.drain_deadline - now, 0))
+	}
 }
 
 @(private)

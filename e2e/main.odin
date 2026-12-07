@@ -907,7 +907,8 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 }
 
 // A process told to stop (SIGTERM) while the engine is out of reach ends once a drain would have, rather than waiting
-// for the engine for ever: it hosts an actor through a forwarder the probe cuts.
+// for the engine for ever: it hosts an actor through a forwarder the probe cuts, which then takes every connection and
+// never answers, so that each attempt to connect hangs.
 drain_without_engine_check :: proc(
 	client: rivet.Client,
 	environment: []string,
@@ -941,9 +942,18 @@ drain_without_engine_check :: proc(
 	_, _, reached := answered(handle, 30 * time.Second)
 	check("an actor answers from the host behind the forwarder", reached)
 
-	forwarder_cut(forwarder)
+	forwarder_cut(forwarder, hold = true)
 	_, lost := said(output, "rivet: connection lost", 5 * time.Second)
 	check("the host loses the engine as the forwarder is cut", lost)
+	// Told to stop while an attempt to connect hangs: the drain begins then, not once the attempt has ended.
+	attempting := false
+	for start := time.tick_now(); !attempting && time.tick_since(start) < 10 * time.Second; {
+		sync.mutex_lock(&forwarder.mutex)
+		attempting = forwarder.held > 0
+		sync.mutex_unlock(&forwarder.mutex)
+		time.sleep(20 * time.Millisecond)
+	}
+	check("the host tries to connect again, and the attempt hangs", attempting)
 	_ = os.process_terminate(fourth) // SIGTERM
 	stopping := time.tick_now()
 	_, waiting := said(output, "waiting up to ", 10 * time.Second)
@@ -955,11 +965,11 @@ drain_without_engine_check :: proc(
 		wait_ms, _ = strconv.parse_int(number)
 	}
 	check("told to stop, the host waits for the engine as long as a drain lasts", waiting && wait_ms > 0, wait_ms)
-	bound := time.Duration(wait_ms) * time.Millisecond + 2 * time.Second
+	bound := time.Duration(wait_ms) * time.Millisecond + 1 * time.Second
 	ended, wait_err := os.process_wait(fourth, max(bound, 10 * time.Second) if waiting else 10 * time.Second)
 	took := time.tick_since(stopping)
 	fmt.printfln("     the host told to stop with the engine out of reach ended %v after (the drain's wait %d ms)", took, wait_ms)
-	check("and then ends, within 2 s of that", wait_err == nil && ended.exited && took <= bound, took)
+	check("and then ends as its deadline passes (within 1 s)", wait_err == nil && ended.exited && took <= bound, took)
 	_, gave_up := said(output, "the engine was out of reach for the whole drain: ending with", 0)
 	check("saying it ends with its actors not stopped", gave_up)
 	if wait_err != nil {
@@ -969,7 +979,7 @@ drain_without_engine_check :: proc(
 }
 
 // A TCP forwarder to the engine, on a port of its own, which can be cut: every connection through it ends, and it
-// takes no more.
+// takes no more, or takes them and holds them without a word.
 Forwarder :: struct {
 	listener: net.TCP_Socket,
 	upstream: string,
@@ -979,6 +989,8 @@ Forwarder :: struct {
 	threads:  [dynamic]^thread.Thread,
 	acceptor: ^thread.Thread,
 	cut:      bool,
+	hold:     bool, // cut, it takes connections and holds them
+	held:     int, // how many it has
 }
 
 forwarder_start :: proc(upstream: string) -> (forwarder: ^Forwarder, ok: bool) {
@@ -1000,6 +1012,14 @@ forwarder_start :: proc(upstream: string) -> (forwarder: ^Forwarder, ok: bool) {
 			if accept_err != nil {
 				return
 			}
+			sync.mutex_lock(&forwarder.mutex)
+			if forwarder.cut && forwarder.hold {
+				append(&forwarder.sockets, client)
+				forwarder.held += 1
+				sync.mutex_unlock(&forwarder.mutex)
+				continue
+			}
+			sync.mutex_unlock(&forwarder.mutex)
 			server, dial_err := net.dial_tcp(forwarder.upstream)
 			sync.mutex_lock(&forwarder.mutex)
 			if dial_err != nil || forwarder.cut {
@@ -1037,23 +1057,29 @@ forwarder_pump :: proc(from, to: net.TCP_Socket) {
 	}
 }
 
-// Ends every connection through it, and takes no more.
-forwarder_cut :: proc(forwarder: ^Forwarder) {
+// Ends every connection through it, and takes no more; or, to `hold`, takes every one that comes and holds it open
+// without a word, as an engine might that is no longer answering.
+forwarder_cut :: proc(forwarder: ^Forwarder, hold := false) {
 	sync.mutex_lock(&forwarder.mutex)
 	forwarder.cut = true
-	net.shutdown(forwarder.listener, .Both) // wakes the acceptor
+	forwarder.hold = hold
+	if !hold {
+		net.shutdown(forwarder.listener, .Both) // wakes the acceptor
+	}
 	for socket in forwarder.sockets {
 		net.shutdown(socket, .Both)
 	}
 	sync.mutex_unlock(&forwarder.mutex)
-	thread.destroy(forwarder.acceptor) // joins it
-	forwarder.acceptor = nil
-	net.close(forwarder.listener)
+	if !hold {
+		thread.destroy(forwarder.acceptor) // joins it
+		forwarder.acceptor = nil
+		net.close(forwarder.listener)
+	}
 }
 
 forwarder_destroy :: proc(forwarder: ^Forwarder) {
 	if forwarder.acceptor != nil {
-		forwarder_cut(forwarder)
+		forwarder_cut(forwarder) // and, if it held them, takes no more
 	}
 	for t in forwarder.threads {
 		thread.destroy(t)
