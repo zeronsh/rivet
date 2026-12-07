@@ -35,6 +35,10 @@ Config :: struct {
 	pool:      string,
 	region:    string,
 	version:   u32,
+	// A file the envoy keeps its key in, with the actors it hosts, so that the next process takes them back at once
+	// after this one is killed (see state.odin). Unset, it takes a new key each time, as RivetKit's does, and the
+	// engine gives its actors to another envoy once it holds this one lost.
+	state_path: string,
 	workers:   int, // unused: every actor's jobs run as async tasks, as many at once as there are actors
 }
 
@@ -47,6 +51,7 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 		pool      = client.pool,
 		region    = os.get_env("RIVET_REGION", allocator),
 		version   = 1,
+		state_path = os.get_env("RIVET_ENVOY_STATE", allocator),
 		workers   = DEFAULT_WORKERS,
 	}
 	if text := os.get_env("RIVET_NODE_VERSION", context.temp_allocator); text != "" {
@@ -73,7 +78,10 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	defer free(envoy, heap)
 	envoy.registry = registry
 	envoy.config = config
-	envoy.key = new_envoy_key()
+	if !state_open(envoy) {
+		return .Failed
+	}
+	defer state_close(envoy)
 	envoy.metadata = {envoy_lost_threshold = 40_000, actor_stop_threshold = 30_000}
 	envoy.instances = make(map[string]^Instance, heap)
 	envoy.live = make(map[u64]^Instance, heap)
@@ -154,6 +162,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 			lose_instances(envoy)
 			delete(envoy.key)
 			envoy.key = new_envoy_key()
+			envoy.state.seen = {} // written again, with the new key
 		}
 		conn, dial_err := websocket.dial(connect_url(envoy, context.temp_allocator), {protocols = connect_protocols(envoy, context.temp_allocator)})
 		if dial_err != nil {
@@ -174,6 +183,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		}
 		backoff(&attempt, retry_after)
 	}
+	state_save(envoy) // as it ends: drained, nothing hosted
 	free_all(context.temp_allocator)
 	if envoy.terminal {
 		return .Failed
@@ -251,6 +261,7 @@ Envoy :: struct {
 	drain_deadline:  i64,
 	drain_sweep_at:  i64,
 	terminal:        bool,
+	state:           Envoy_State, // state.odin's
 }
 
 @(private)
@@ -578,6 +589,7 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 			}
 		}
 		next_ms := run_timers(envoy)
+		state_save(envoy)
 		if !flush_outbox(envoy, conn) {
 			return 0
 		}
@@ -769,6 +781,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		async.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
 		envoy.has_metadata = true
+		state_report_orphans_locked(envoy)
 		async.mutex_unlock(&envoy.mutex)
 		envoy.last_contact_ms = now_ms()
 		log.infof("rivet: connected to %s as %s", envoy.config.endpoint, envoy.key)

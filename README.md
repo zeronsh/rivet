@@ -90,6 +90,10 @@ handle := rivet.get_or_create(client, counter.actor, "default")
 count, err := rivet.call(handle, counter.increment, {amount = 1})
 ```
 
+### When the process is killed
+
+The engine keeps a disconnected envoy's actors for its lost threshold (`pegboard.node_lost_threshold`, 40 s unless set), since the envoy may come back with them, and requests for them wait until then. An envoy takes a new random key each time it starts, as RivetKit 3.1.2's does, so after its process is killed its actors move only once that threshold has passed. Give it a state file (`Config.state_path`, `RIVET_ENVOY_STATE`) and it keeps its key there, with the actors it hosts: the next process started with the file connects under the same key and reports the actors the killed one hosted stopped, and the engine starts each again as its next request comes, at once. The file is locked while a process holds it, and another refuses to start with it. Without the file nothing changes.
+
 ### Handlers are tasks
 
 Every actor's hooks, actions and background tasks run as tasks of [odinlibs/async](https://github.com/zeronsh/odinlibs/tree/main/async), many to a thread. `serve` starts a runtime for them when called off a task, and uses the caller's when called on one. The engine's connection is kept on a thread of its own.
@@ -112,6 +116,8 @@ The probes host their own actors and check them live against the engine: 50 chec
 ```
 $ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh
 ```
+
+`RIVET_PROBE_SCENARIO=crash-takeover ./sdk-probe` hosts the probe's actors in a process of its own with a state file, kills it (SIGKILL), starts another with the file, and checks that the actor answers from it within 5 s, with its SQLite intact, and that a third process given the held file refuses to start. Against the default engine: 0.1 to 2.2 s, where without the file it is about 46 s.
 
 opm installs the compiler pinned in `odin.toml` (`[toolchain]`, Odin dev-2026-12) and odinlibs. rivet's own packages import each other by relative path. To work on odinlibs at the same time, `opm link odinlibs ../odinlibs`.
 

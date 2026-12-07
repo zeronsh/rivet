@@ -74,6 +74,12 @@ jobs:
           RIVET_ENDPOINT: http://127.0.0.1:6420
           RIVET_TOKEN: dev
         run: timeout 600 ./wf-probe
+      - name: A killed process's actors taken back at once
+        env:
+          RIVET_ENDPOINT: http://127.0.0.1:6420
+          RIVET_TOKEN: dev
+          RIVET_PROBE_SCENARIO: crash-takeover
+        run: timeout 300 ./sdk-probe
       - name: No actor wake failures
         run: sleep 8 && scripts/wake-failures.sh
       - name: Restart the engine with short start thresholds
