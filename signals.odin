@@ -16,9 +16,10 @@ serve, and a handler of the process's own runs. One that comes within SAME_SIGNA
 one: under a wrapper that passes Ctrl-C on to its child (npm, concurrently, honcho), the child gets it twice,
 microseconds apart, from the terminal and from the wrapper.
 
-A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only a count
-and a pipe made once and never closed. A thread of its own, for the life of the process, waits on the pipe and has the
-envoys serving drain, under a lock each envoy is taken off under before it is freed.
+A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only
+atomics, the actions there before (written only while serve's handler is not installed), and a pipe made once and never
+closed. A thread of its own, for the life of the process, waits on the pipe and has the envoys serving drain, under a
+lock each envoy is taken off under, as its session ends and before it is freed.
 */
 
 // A signal this soon after the first is taken for the same one.
