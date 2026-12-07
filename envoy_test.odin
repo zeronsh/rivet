@@ -217,6 +217,9 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 			ws_key = strings.trim_space(value)
 		}
 	}
+	if key == "" {
+		return // not the envoy: something else on the host trying the port (a HEAD /, say)
+	}
 	hash: sha1.Context
 	sha1.init(&hash)
 	sha1.update(&hash, transmute([]byte)ws_key)
@@ -816,7 +819,8 @@ drain_without_engine_counts_the_actors_stopping_too :: proc(t: ^testing.T) {
 
 // A report of an actor the last process hosted that the engine ends the connection over, every time (as it does one
 // naming an id it cannot read), is made on ORPHAN_LOST_CONNECTIONS connections, and then let go of, and the state file
-// no longer has it: the envoy is not kept from the engine for ever, across restarts too.
+// no longer has it: the envoy is not kept from the engine for ever, across restarts too. Hosting nothing else, it then
+// takes a new key, so that the engine holds the old one lost, as without a file.
 @(test)
 orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
 	heap := runtime.heap_allocator()
@@ -862,7 +866,8 @@ orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
 	time.sleep(300 * time.Millisecond)
 	sync.mutex_lock(&f.mutex)
 	testing.expectf(t, f.reports == ORPHAN_LOST_CONNECTIONS, "the report is made on %d connections, then no more: %d", ORPHAN_LOST_CONNECTIONS, f.reports)
-	testing.expect(t, len(f.keys) > 0 && f.keys[0] == "0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f", "under the key the file kept")
+	testing.expect(t, len(f.keys) > ORPHAN_LOST_CONNECTIONS && f.keys[0] == "0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f", "under the key the file kept")
+	testing.expect(t, len(f.keys) > ORPHAN_LOST_CONNECTIONS && f.keys[ORPHAN_LOST_CONNECTIONS] != f.keys[0], "and then, nothing else hosted, under a new one")
 	sync.mutex_unlock(&f.mutex)
 
 	returned := served_drain(&s, 3_000)

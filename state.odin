@@ -538,9 +538,17 @@ state_acknowledged_locked :: proc(envoy: ^Envoy, checkpoint: protocol.Actor_Chec
 // The connection the orphans were reported on is gone: they are reported again on the next, unless this is the
 // ORPHAN_LOST_CONNECTIONS-th connection that ended with an orphan's report on it and not acknowledged, which lets go
 // of it (its floor stays). Called with the envoy's mutex held.
+//
+// A report let go of leaves the engine holding that generation on this envoy's key, which it is never told has ended:
+// worse than no state file, under which the old key is held lost after the lost threshold, and its actors moved on. So
+// if nothing else is hosted here, the envoy takes a new key, and the engine holds the old one lost, as without a file.
+// If actors are hosted under the key, it is kept, as they would be lost with it: the generation let go of is left to
+// the engine, as it was before the report was made, and to the next key the envoy takes (when it is held lost, or the
+// next process starts without the file).
 @(private)
 state_session_lost_locked :: proc(envoy: ^Envoy) {
 	state := &envoy.state
+	let_go := false
 	for i := len(state.orphans) - 1; i >= 0; i -= 1 {
 		orphan := &state.orphans[i]
 		if !orphan.reported {
@@ -552,7 +560,12 @@ state_session_lost_locked :: proc(envoy: ^Envoy) {
 			log.warnf("rivet: letting go of the report that actor %s generation %d stopped: %d connections ended with it made and not acknowledged", orphan.actor_id, orphan.generation, orphan.unacknowledged)
 			delete(orphan.actor_id, runtime.heap_allocator())
 			ordered_remove(&state.orphans, i)
+			let_go = true
 		}
+	}
+	if let_go && len(envoy.instances) == 0 && len(envoy.retired) == 0 {
+		log.warn("rivet: taking a new key, so that the engine holds the old one lost, and moves on what it holds there")
+		take_new_key_locked(envoy)
 	}
 }
 

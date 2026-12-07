@@ -1109,11 +1109,18 @@ lose_if_lost :: proc(envoy: ^Envoy) {
 	}
 	lose_instances(envoy)
 	async.mutex_lock(&envoy.mutex)
+	take_new_key_locked(envoy)
+	async.mutex_unlock(&envoy.mutex)
+}
+
+// The envoy comes back as one the engine has not seen: the next connection is under a new key. Called with the envoy's
+// mutex held, between connections.
+@(private)
+take_new_key_locked :: proc(envoy: ^Envoy) {
 	delete(envoy.key, runtime.heap_allocator())
 	envoy.key = new_envoy_key()
 	state_new_key_locked(envoy)
 	envoy.last_contact_ms = 0
-	async.mutex_unlock(&envoy.mutex)
 }
 
 // The engine holds this envoy lost: it has heard nothing from it for its lost threshold, and gives its actors to others.

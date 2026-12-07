@@ -330,7 +330,9 @@ orphan_report_let_go_of_after_so_many_lost_connections :: proc(t: ^testing.T) {
 	add_orphan(envoy, refused, 5)
 	state_raise_floor(&envoy.state, refused, 5)
 
+	key := strings.clone(envoy.key, context.temp_allocator)
 	for connection in 1 ..= ORPHAN_LOST_CONNECTIONS {
+		testing.expect_value(t, envoy.key, key) // until the report is let go of
 		testing.expectf(t, len(envoy.state.orphans) >= 1 && envoy.state.orphans[len(envoy.state.orphans) - 1].actor_id == refused, "connection %d: the report is made", connection)
 		state_report_orphans_locked(envoy)
 		if connection == 1 {
@@ -340,6 +342,7 @@ orphan_report_let_go_of_after_so_many_lost_connections :: proc(t: ^testing.T) {
 		state_session_lost_locked(envoy)
 	}
 	testing.expect_value(t, len(envoy.state.orphans), 0)
+	testing.expect(t, envoy.key != key, "nothing else hosted, the envoy takes a new key, which the engine has not seen")
 	testing.expect(t, state_below_floor_locked(envoy, refused, 5), "a start replayed for its generation is still dropped")
 
 	// Lost connections it was not reported on (the engine never said Init) do not count.
