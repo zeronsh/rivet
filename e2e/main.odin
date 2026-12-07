@@ -996,8 +996,23 @@ signals_check :: proc(
 		check("an actor answers from the host behind the forwarder", reached)
 		forwarder_cut(forwarder, hold = true)
 		_ = os.process_terminate(draining_host) // SIGTERM
+		first := time.tick_now()
+		if !own {
+			// Twice, 20 ms apart, as a wrapper that passes Ctrl-C on to its child has it come (the second after the first
+			// was handled: one still pending would merge with it): taken for one.
+			time.sleep(20 * time.Millisecond)
+			_ = os.process_terminate(draining_host)
+		}
 		_, waiting := said(output, "waiting up to ", 10 * time.Second)
-		check("told to stop with the engine out of reach, the host drains, waiting for it", waiting)
+		// Until later than 250 ms after the first signal (SAME_SIGNAL_MS, in signals.odin), for the second: the host
+		// goes on draining.
+		early, early_err := os.process_wait(draining_host, max(300 * time.Millisecond - time.tick_since(first), 10 * time.Millisecond))
+		running := early_err != nil && !early.exited // the wait timed out
+		if !own {
+			check("told to stop twice, 20 ms apart, with the engine out of reach, the host takes it for once, and drains, waiting for it", waiting && running, fmt.tprint(early, early_err))
+		} else {
+			check("told to stop with the engine out of reach, the host drains, waiting for it", waiting && running, fmt.tprint(early, early_err))
+		}
 		_ = os.process_terminate(draining_host) // and again
 		again := time.tick_now()
 		if !own {

@@ -11,12 +11,18 @@ the actions there before are put back as the last one returns, as they were: fla
 (SA_SIGINFO). A signal ignored as the first began to serve (nohup, a job started in the background) stays ignored. The
 first signal has every envoy serving drain; a second one while they still serve is passed on to the action there before
 serve, for whoever will not wait for the drain: the default ends the process at once, as the signal would without
-serve, and a handler of the process's own runs.
+serve, and a handler of the process's own runs. One that comes within SAME_SIGNAL_MS of the first is taken for the same
+one: under a wrapper that passes Ctrl-C on to its child (npm, concurrently, honcho), the child gets it twice,
+microseconds apart, from the terminal and from the wrapper.
 
 A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only a count
 and a pipe made once and never closed. A thread of its own, for the life of the process, waits on the pipe and has the
 envoys serving drain, under a lock each envoy is taken off under before it is freed.
 */
+
+// A signal this soon after the first is taken for the same one.
+@(private)
+SAME_SIGNAL_MS :: 250
 
 @(private = "file")
 Signal_Watch :: struct {
@@ -42,14 +48,26 @@ signals_seen: int // SIGTERM and SIGINT, as the handler counts them
 @(private = "file")
 signals_base: int // signals_seen as the first envoy of those serving began to
 @(private = "file")
+first_signal_ns: i64 // CLOCK_MONOTONIC as the first signal since then came: 0 until it has
+@(private = "file")
 serving: int // envoys serving
 
 @(private = "file")
 on_terminate :: proc "c" (signal: posix.Signal) {
 	seen := sync.atomic_add(&signals_seen, 1)
-	if sync.atomic_load(&serving) > 0 && seen > sync.atomic_load(&signals_base) {
-		pass_on(signal) // a second signal
-		return
+	if sync.atomic_load(&serving) > 0 {
+		now: posix.timespec
+		posix.clock_gettime(.MONOTONIC, &now)
+		now_ns := i64(now.tv_sec) * 1e9 + i64(now.tv_nsec)
+		if seen > sync.atomic_load(&signals_base) {
+			first := sync.atomic_load(&first_signal_ns)
+			if first == 0 || now_ns - first < SAME_SIGNAL_MS * 1e6 {
+				return // the first again (or one that came with it, on another thread, before it was timed)
+			}
+			pass_on(signal) // a second signal
+			return
+		}
+		sync.atomic_store(&first_signal_ns, now_ns)
 	}
 	if fd := posix.FD(sync.atomic_load(&signal_write_fd)); fd >= 0 {
 		byte_value := u8(1)
@@ -96,6 +114,7 @@ signals_watch :: proc(envoy: ^Envoy) -> bool {
 	envoy.signal_base = sync.atomic_load(&signals_seen)
 	if len(w.envoys) == 0 {
 		sync.atomic_store(&signals_base, envoy.signal_base)
+		sync.atomic_store(&first_signal_ns, 0)
 		ours := posix.sigaction_t{sa_handler = on_terminate, sa_flags = {.RESTART}}
 		posix.sigemptyset(&ours.sa_mask)
 		for signal in WATCHED {
