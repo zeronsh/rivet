@@ -717,12 +717,11 @@ main :: proc() {
 			continue
 		}
 		_, _ = websocket.read(socket, 5_000)
-		// Its close frame, or the connection's end: the gateway sends the frame and ends the connection at once, and
-		// odinlibs v0.2.0's websocket.fill loses a frame that arrives with the end (it reads the end as Closed). Either
-		// way the actor closed it; a read that times out has not.
+		// Its close frame: the gateway sends it and ends the connection at once, which odinlibs reads the frame before
+		// (since v0.2.4; before, a frame that arrived with the end was lost).
 		end, end_err := websocket.read(socket, 5_000)
 		code, reason := websocket.close_code(end)
-		closed := end_err == nil && end.opcode == .Close && code == 1000 || end_err == .Closed
+		closed := end_err == nil && end.opcode == .Close && code == 1000
 		check(fmt.tprintf("the actor closed its raw websocket (%s)", path), closed, fmt.tprint(end_err, end.opcode, code, reason))
 		websocket.close(socket)
 	}

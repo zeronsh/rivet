@@ -4,7 +4,7 @@ version = "0.4.0"
 module = "github.com/zeronsh/rivet"
 
 [dependencies]
-odinlibs = { git = "https://github.com/zeronsh/odinlibs", version = "v0.2.0" }
+odinlibs = { git = "https://github.com/zeronsh/odinlibs", version = "v0.2.4" }
 
 [toolchain]
 version = "dev-2026-12"
