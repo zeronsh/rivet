@@ -99,7 +99,7 @@ Serve_Run :: struct {
 	log:        Serve_Log,
 	result:     Error,
 	ended:      sync.Sema, // posted as async.run has returned
-	give_up_at: i64, // mono_ms, atomic: once the session has ended, when the runtime is no longer waited for
+	give_up_at: i64, // mono_ms, atomic: when the runtime is no longer waited for, once the session has ended (end_actors)
 	refs:       int,
 }
 
@@ -232,7 +232,8 @@ serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> E
 		// task may be held up past serve's return (a handler blocking its thread), and the deferred call never come.
 		signals_unwatch(envoy)
 		if run := envoy.run; run != nil {
-			// Should serve's task be held up (a handler blocking its thread), serve_on_thread returns without it then.
+			// Should serve's task be held up (a handler blocking its thread) before it reaches end_actors, which counts
+			// it again from its start, serve_on_thread returns without it then.
 			sync.atomic_store(&run.give_up_at, mono_ms() + ACTOR_TASKS_GRACE_MS + 500)
 		}
 		async.thread_end()
@@ -344,6 +345,11 @@ end_actors :: proc(envoy: ^Envoy) -> (ended: bool) {
 	async.mutex_unlock(&envoy.mutex)
 	async.shield() // serve's task may be cancelled: this wait is not
 	started := mono_ms()
+	if run := envoy.run; run != nil {
+		// serve_on_thread gives up on the runtime only once this wait has had its grace, however late it began (serve's
+		// task held up after the session ended): it may well end in time.
+		sync.atomic_store(&run.give_up_at, started + ACTOR_TASKS_GRACE_MS + 500)
+	}
 	for {
 		running := sync.atomic_load(&envoy.actor_tasks)
 		if running == 0 {

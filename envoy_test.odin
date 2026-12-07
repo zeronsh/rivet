@@ -1047,6 +1047,72 @@ serve_puts_the_signals_back_without_a_handler_that_blocks_its_thread :: proc(t: 
 }
 
 @(private = "file")
+late_blocking_since: i64
+@(private = "file")
+late_run_ended: i64
+
+// serve's task held up past the session's end (here by a handler blocking serve's own thread for 1.4 s, from as the
+// engine ends the envoy), and then the actors' tasks ending in their grace (the handler's cleanup, 600 ms through
+// async): serve waits for them, and returns what the session ended with, rather than give up on them as though the grace
+// had been counted from the session's end.
+@(test)
+serve_gives_the_actors_their_grace_from_when_it_stops_them :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		for !aborted(&task.ctx) {
+			sync.atomic_store(&late_blocking_since, mono_ms())
+			time.sleep(1_400 * time.Millisecond) // blocks serve's thread too
+			async.sleep(10 * time.Millisecond)
+		}
+		async.shield()
+		async.sleep(600 * time.Millisecond) // a cleanup, through async
+		sync.atomic_store(&late_run_ended, mono_ms())
+	}}, {})
+	defer test_registry_destroy(&registry)
+	captured := Captured_Log{text = make([dynamic]byte, runtime.heap_allocator())}
+	defer delete(captured.text)
+	Off_Task :: struct {
+		registry:    ^Registry,
+		config:      Config,
+		result:      Error,
+		returned_at: i64,
+	}
+	off := Off_Task{registry = &registry, config = test_config(f)}
+	sync.atomic_store(&serve_loops, 1)
+	runner: ^thread.Thread
+	{
+		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
+		runner = thread.create_and_start_with_poly_data(&off, proc(off: ^Off_Task) {
+			off.result = serve(off.registry, off.config) // off a task
+			sync.atomic_store(&off.returned_at, mono_ms())
+		}, context)
+	}
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	sync.atomic_store(&serve_loops, 0)
+	// As the handler begins to block its thread (again), the engine ends the envoy.
+	time.sleep(100 * time.Millisecond)
+	for since := sync.atomic_load(&late_blocking_since); sync.atomic_load(&late_blocking_since) == since; {
+		time.sleep(time.Millisecond)
+	}
+	fake_set_mode(f, .Close)
+	for until := mono_ms() + 6_000; sync.atomic_load(&off.returned_at) == 0 && mono_ms() < until; {
+		time.sleep(5 * time.Millisecond)
+	}
+	returned := sync.atomic_load(&off.returned_at)
+	ended := sync.atomic_load(&late_run_ended)
+	testing.expect(t, returned != 0, "serve returns")
+	testing.expectf(t, returned != 0 && ended != 0 && ended <= returned, "once the handler has ended, in its grace: ended %d ms before serve returned (-1: not by then)", returned - ended if ended != 0 && returned != 0 else -1)
+	result, is_transport := off.result.(Transport_Error)
+	testing.expectf(t, !(is_transport && result == .Timed_Out), "not giving up on it: %v", off.result)
+	testing.expect(t, !captured_has(&captured, "left behind"), "nor saying so")
+	thread.destroy(runner)
+}
+
+@(private = "file")
 lost_socket_hooks: int
 
 // A raw websocket open to an actor when the engine holds the envoy lost: the connection's end has the actor let the
