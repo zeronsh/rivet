@@ -144,6 +144,14 @@ session_poll :: proc(socket: net.TCP_Socket, ready, again: async.Chan(bool)) {
 	}
 }
 
+// Waits, with no connection, for a wake or timeout_ms: false once that has passed (or the waiting task is cancelled).
+@(private)
+session_sleep :: proc(w: ^Session_Wait, timeout_ms: int) -> bool {
+	async.timeout(time.Duration(max(timeout_ms, 0)) * time.Millisecond)
+	_, err := async.chan_recv(w.wakes)
+	return err == nil
+}
+
 // Waits for the socket, a wake, or timeout_ms (none if negative).
 @(private)
 session_wait :: proc(w: ^Session_Wait, timeout_ms: int) -> Wait_Result {

@@ -63,7 +63,9 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 	return config, true
 }
 
-// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained. Every actor's jobs
+// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: with the engine out of
+// reach, the drain waits for it as long as one lasts (the engine's drain period and stop threshold, 30 s unless set),
+// and ends without it. Every actor's jobs
 // and tasks run as async tasks: called off a task, it starts a runtime for them (async.run), and returns once
 // everything in it has ended.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
@@ -160,6 +162,9 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 keep_session :: proc(envoy: ^Envoy) -> Error {
 	attempt := 0
 	for !sync.atomic_load(&envoy.finished) {
+		if sync.atomic_load(&envoy.draining) && drain_without_engine(envoy) {
+			break
+		}
 		if envoy.last_contact_ms > 0 && now_ms() - envoy.last_contact_ms > envoy.metadata.envoy_lost_threshold {
 			lose_instances(envoy)
 			async.mutex_lock(&envoy.mutex)
@@ -171,7 +176,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		conn, dial_err := websocket.dial(connect_url(envoy, context.temp_allocator), {protocols = connect_protocols(envoy, context.temp_allocator)})
 		if dial_err != nil {
 			log.warnf("rivet: connect failed: %v", dial_err)
-			backoff(&attempt, 0)
+			backoff(envoy, &attempt, 0)
 			continue
 		}
 		connected_at := now_ms()
@@ -185,7 +190,7 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 		if now_ms() - connected_at > 60_000 {
 			attempt = 0
 		}
-		backoff(&attempt, retry_after)
+		backoff(envoy, &attempt, retry_after)
 	}
 	state_save(envoy) // as it ends: drained, nothing hosted
 	free_all(context.temp_allocator)
@@ -533,8 +538,9 @@ slice_of_strings :: proc(values: []string, allocator := context.allocator) -> []
 	return result
 }
 
+// Waits before the next attempt to connect: no longer than a drain has left, and, told to stop meanwhile, no longer.
 @(private)
-backoff :: proc(attempt: ^int, retry_after_ms: int) {
+backoff :: proc(envoy: ^Envoy, attempt: ^int, retry_after_ms: int) {
 	delay: int
 	if retry_after_ms > 0 {
 		hint := clamp(retry_after_ms, 100, 5_000)
@@ -543,7 +549,52 @@ backoff :: proc(attempt: ^int, retry_after_ms: int) {
 		delay = rand.int_max(min(1_000 << uint(min(attempt^, 3)), 4_000) + 1)
 	}
 	attempt^ += 1
-	async.sleep(time.Duration(delay) * time.Millisecond)
+	until := now_ms() + i64(delay)
+	draining := sync.atomic_load(&envoy.draining)
+	if draining {
+		until = min(until, envoy.drain_deadline + 1) // set by drain_without_engine, on this thread
+	}
+	for {
+		left := until - now_ms()
+		if left <= 0 || !session_sleep(&envoy.waiter, int(left)) {
+			return
+		}
+		// Woken: by a job's message, which waits for the connection, or by a signal, which the drain looks at at once.
+		if !draining && sync.atomic_load(&envoy.draining) {
+			return
+		}
+	}
+}
+
+// Draining while the engine is out of reach: it is what stops the actors, so the envoy waits for it as long as a
+// drain would last, trying to connect meanwhile, and then ends without it (at once if it hosts nothing). The actors it
+// still hosts are aborted, and stay in the state file, if there is one, for the next process to report stopped. True
+// once it ends. Called on the session's thread, between connections.
+@(private)
+drain_without_engine :: proc(envoy: ^Envoy) -> bool {
+	now := now_ms()
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
+	if len(envoy.instances) == 0 && len(envoy.retired) == 0 {
+		sync.atomic_store(&envoy.finished, true)
+		return true
+	}
+	if envoy.drain_deadline == 0 {
+		period := max(envoy.metadata.envoy_drain_period, 0) if envoy.has_metadata else 0
+		wait := period + max(envoy.metadata.actor_stop_threshold, 1)
+		envoy.drain_deadline = now + wait
+		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", wait)
+	}
+	if now <= envoy.drain_deadline {
+		return false
+	}
+	log.warnf("rivet: the engine was out of reach for the whole drain: ending with %d actors not stopped", len(envoy.instances))
+	for _, instance in envoy.instances {
+		instance.phase = .Stopped
+		signal_abort(instance)
+	}
+	sync.atomic_store(&envoy.finished, true)
+	return true
 }
 
 @(private)
