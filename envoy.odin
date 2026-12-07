@@ -409,10 +409,7 @@ dial_start :: proc(envoy: ^Envoy) -> ^Dial {
 dial_run :: proc(d: ^Dial) {
 	context.allocator = runtime.heap_allocator()
 	async.timeout(CONNECT_TIMEOUT) // the whole attempt's, which dial's timeout is each step's
-	conn, err := websocket.dial(d.url, {protocols = d.protocols, timeout_ms = int(CONNECT_TIMEOUT / time.Millisecond)})
-	if err != nil {
-		conn = nil // dial has destroyed it, but may still return it (odinlibs v0.2.4)
-	}
+	conn, err := websocket.dial(d.url, {protocols = d.protocols, timeout_ms = int(CONNECT_TIMEOUT / time.Millisecond)}) // nil on an error
 	async.thread_end()
 	sync.mutex_lock(&d.mutex)
 	d.conn, d.err, d.ended = conn, err, true
