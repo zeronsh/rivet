@@ -867,7 +867,7 @@ contact_deadline :: proc(envoy: ^Envoy) -> i64 {
 
 @(private)
 run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: int) {
-	if !write_message(conn, metadata_message(envoy)) {
+	if !write_message(envoy, conn, metadata_message(envoy)) {
 		return 0
 	}
 	frame_arena: virtual.Arena
@@ -936,7 +936,7 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 		}
 		free_all(context.temp_allocator)
 		if sync.atomic_load(&envoy.finished) {
-			websocket.write(conn, .Close, {0x03, 0xE8})
+			websocket.write(conn, .Close, {0x03, 0xE8}, write_timeout_ms(envoy))
 			return 0
 		}
 		if lost_at := contact_deadline(envoy); lost_at != 0 {
@@ -967,13 +967,30 @@ close_retry_after :: proc(envoy: ^Envoy, reason: string) -> int {
 }
 
 @(private)
-write_message :: proc(conn: ^websocket.Conn, message: protocol.To_Rivet) -> bool {
+write_message :: proc(envoy: ^Envoy, conn: ^websocket.Conn, message: protocol.To_Rivet) -> bool {
 	frame, err := bare.marshal(message, context.temp_allocator)
 	if err != nil {
 		log.errorf("rivet: encode failed: %v", err)
 		return true
 	}
-	return websocket.write(conn, .Binary, frame) == nil
+	return websocket.write(conn, .Binary, frame, write_timeout_ms(envoy)) == nil
+}
+
+// How long a write to the engine may wait for the socket to take it: 30 s at most, as long as websocket.write gives one,
+// and no longer than the engine is still held to be there (its lost threshold since it was last heard from), nor past
+// the drain's deadline. Against a peer that takes nothing more (a network that drops everything), a write holds up
+// neither the judgment of the engine's silence nor the drain's end.
+@(private)
+write_timeout_ms :: proc(envoy: ^Envoy) -> int {
+	now := mono_ms()
+	until := now + 30_000
+	if lost_at := contact_deadline(envoy); lost_at != 0 {
+		until = min(until, lost_at)
+	}
+	if sync.atomic_load(&envoy.draining) && envoy.drain_deadline != 0 {
+		until = min(until, envoy.drain_deadline) // set as the drain began, on this thread
+	}
+	return int(max(until - now, 0))
 }
 
 @(private)
@@ -1009,7 +1026,7 @@ flush_outbox :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> bool {
 	async.mutex_unlock(&envoy.mutex)
 	defer delete(frames)
 	for frame, index in frames {
-		if websocket.write(conn, .Binary, frame) != nil {
+		if websocket.write(conn, .Binary, frame, write_timeout_ms(envoy)) != nil {
 			for remaining in frames[index:] {
 				delete(remaining, runtime.heap_allocator())
 			}
@@ -1140,7 +1157,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 			// A ping before Init is answered, but is not taken for the engine's word, as RivetKit's envoy does not.
 			envoy.last_contact_ms = mono_ms()
 		}
-		write_message(conn, protocol.To_Rivet_Pong{ts = value.ts})
+		write_message(envoy, conn, protocol.To_Rivet_Pong{ts = value.ts})
 	case protocol.To_Envoy_Init:
 		async.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
@@ -1155,7 +1172,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 		for command in value {
 			handle_command(envoy, command)
 		}
-		ack_commands(conn, value)
+		ack_commands(envoy, conn, value)
 	case protocol.To_Envoy_Ack_Events:
 		acknowledge(envoy, value.last_event_checkpoints)
 	case protocol.To_Envoy_Kv_Response:
@@ -1290,7 +1307,7 @@ find_instance :: proc(envoy: ^Envoy, actor_id: string, generation: Maybe(u32)) -
 // as RivetKit's envoy does. The engine stops replaying acked commands on reconnect, and a 3.1.2
 // engine waits for a start's ack before it delivers a stop for that generation.
 @(private)
-ack_commands :: proc(conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) {
+ack_commands :: proc(envoy: ^Envoy, conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) {
 	if len(commands) == 0 {
 		return
 	}
@@ -1305,7 +1322,7 @@ ack_commands :: proc(conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands
 		}
 		append(&highest, checkpoint)
 	}
-	write_message(conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
+	write_message(envoy, conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
 }
 
 @(private)

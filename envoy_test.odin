@@ -30,6 +30,7 @@ Fake_Mode :: enum {
 	Hold, // the connection open is closed, and those that come are taken and held open without a word
 	Close, // the connection open is closed as the engine closes one whose pool is gone, which ends the envoy (and so
 	// are those that come)
+	Stall, // the connection open stays open, but nothing more is sent on it, nor read from it, as by a peer gone
 }
 
 @(private = "file")
@@ -162,7 +163,7 @@ fake_run :: proc(f: ^Fake_Engine) {
 			continue
 		}
 		switch mode {
-		case .Refuse, .Close:
+		case .Refuse, .Close, .Stall:
 			net.close(peer)
 		case .Hold:
 			sync.mutex_lock(&f.mutex)
@@ -240,6 +241,10 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 		sync.mutex_unlock(&f.mutex)
 		if quit || mode == .Refuse || mode == .Hold {
 			return
+		}
+		if mode == .Stall {
+			time.sleep(10 * time.Millisecond)
+			continue
 		}
 		if mode == .Close {
 			reason := "pool.not_found"
@@ -501,6 +506,7 @@ Served :: struct {
 	registry:    ^Registry,
 	config:      Config,
 	log:         ^Captured_Log, // what the envoy says, if not nil
+	quiet:       bool, // what it says goes to log only, not on to the test's logger (where an error fails the test)
 	drain:       bool,
 	result:      Error,
 	returned_at: i64,
@@ -511,7 +517,7 @@ Served :: struct {
 served_start :: proc(s: ^Served) {
 	logger := context.logger
 	if s.log != nil {
-		s.log.next = context.logger
+		s.log.next = {} if s.quiet else context.logger
 		s.log.text = make([dynamic]byte, runtime.heap_allocator())
 		logger = {procedure = captured_log_proc, data = s.log, lowest_level = .Debug}
 	}
@@ -961,6 +967,53 @@ lost_actor_runs_no_socket_hooks :: proc(t: ^testing.T) {
 	testing.expect(t, closed != 0, "the envoy leaves the silent connection, and loses the actor")
 	time.sleep(500 * time.Millisecond)
 	testing.expectf(t, sync.atomic_load(&lost_socket_hooks) == 0, "no socket hook runs on the lost actor: %d did", sync.atomic_load(&lost_socket_hooks))
+
+	returned := served_drain(&s, 3_000)
+	testing.expect(t, returned != 0, "serve returns")
+}
+
+@(private = "file")
+stalled_send: bool
+
+// A connection whose peer takes nothing more (a network that drops everything) while the envoy writes to it: a write
+// waits no longer than the engine is held to be there, and the envoy loses its actors at the lost threshold, rather
+// than once the write has waited its 30 s.
+@(test)
+write_to_a_stalled_peer_waits_no_longer_than_the_lost_threshold :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 1_500, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	sync.atomic_store(&stalled_send, false)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		for !sync.atomic_load(&stalled_send) {
+			if async.sleep(10 * time.Millisecond) != nil {
+				return
+			}
+		}
+		// A request larger than the socket's buffers, which the peer does not read: its write waits.
+		big := strings.repeat("x", 8 << 20, runtime.heap_allocator())
+		defer delete(big, runtime.heap_allocator())
+		_, _ = sql_execute(&task.ctx, "SELECT length(?)", big)
+	}}, {})
+	defer test_registry_destroy(&registry)
+	captured: Captured_Log
+	s := Served{registry = &registry, config = test_config(f), log = &captured, quiet = true}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, fake_settled, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	fake_set_mode(f, .Stall)
+	last_ping := fake_seen(f, proc(f: ^Fake_Engine) -> i64 { return f.last_ping_at })
+	sync.atomic_store(&stalled_send, true)
+	lost_at: i64
+	for until := now_ms() + 6_000; lost_at == 0 && now_ms() < until; {
+		if captured_has(&captured, "the engine holds this envoy lost") {
+			lost_at = now_ms()
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	testing.expectf(t, lost_at != 0 && lost_at - last_ping <= 1_500 + 700, "the envoy loses its actors at the lost threshold, 1500 ms after the last ping: %d ms", lost_at - last_ping if lost_at != 0 else -1)
 
 	returned := served_drain(&s, 3_000)
 	testing.expect(t, returned != 0, "serve returns")
