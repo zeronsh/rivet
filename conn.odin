@@ -24,6 +24,11 @@ Conn_Kind :: enum {
 	Inspector,
 }
 
+// A connection to an actor: an actor client's, a raw WebSocket, an HTTP request's. A ^Conn handed to a hook or handler
+// is good until the connection closes: it is freed once on_disconnect has returned for it, in the actor's next job at the
+// latest, and its `id` with it. Code that runs later (a timer, a scheduled action, a background task, another
+// connection's handler) keeps a copy of the id instead, and looks the connection up with conn_by_id, which finds none
+// once it has closed.
 Conn :: struct {
 	id:            string,
 	kind:          Conn_Kind,
@@ -90,6 +95,16 @@ disconnect :: proc(conn: ^Conn, reason := "") {
 	delete_key(&envoy.sockets, conn.key)
 	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
+}
+
+// The actor's open connection with this id, or nil once it has closed (see Conn).
+conn_by_id :: proc(ctx: ^Context, id: string) -> ^Conn {
+	for conn in ctx.instance.conns {
+		if conn.id == id && conn.connected && !conn.closed && conn.kind != .Inspector {
+			return conn
+		}
+	}
+	return nil
 }
 
 conns :: proc(ctx: ^Context, allocator := context.allocator) -> []^Conn {

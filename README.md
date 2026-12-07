@@ -90,6 +90,8 @@ handle := rivet.get_or_create(client, counter.actor, "default")
 count, err := rivet.call(handle, counter.increment, {amount = 1})
 ```
 
+A `^rivet.Conn` handed to a hook or handler is good until its connection closes: it is freed once `on_disconnect` has returned for it. Code that runs later, from a timer, a scheduled action, a background task or another connection's handler, keeps a copy of `conn.id` (whose bytes are freed with it too) and looks the connection up with `rivet.conn_by_id(ctx, id)`, which is nil once it has closed; `rivet.conns(ctx)` lists those open.
+
 ### When the process is killed
 
 The engine keeps a disconnected envoy's actors for its lost threshold (`pegboard.node_lost_threshold`, 40 s unless set), since the envoy may come back with them, and requests for them wait until then. An envoy takes a new random key each time it starts, as RivetKit 3.1.2's does, so after its process is killed its actors move only once that threshold has passed. Give it a state file (`Config.state_path`, `RIVET_ENVOY_STATE`) and it keeps its key there, with the actors it hosts: the next process started with the file connects under the same key and reports the actors the killed one hosted stopped, and the engine starts each again as its next request comes, at once. The engine acknowledges each report; until it has, the report is kept, and made again on the next connection, and a start the engine replays for a generation reported stopped is dropped. Without the file nothing changes.

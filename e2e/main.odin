@@ -1,5 +1,6 @@
 package main
 
+import "core:encoding/uuid"
 import "core:fmt"
 import "core:log"
 import "core:os"
@@ -438,11 +439,15 @@ on_request :: proc(ctx: ^rivet.Context, vars: ^Vars, request: ^http.Request, res
 
 on_websocket :: proc(ctx: ^rivet.Context, vars: ^Vars, conn: ^rivet.Conn) -> rivet.Error {
 	rivet.socket_send_text(conn, fmt.tprintf("welcome %s", conn.request.path))
-	// The actor closes these itself, after a moment: from a timer, or from a scheduled action.
+	// The actor closes these itself, after a moment: from a timer, or from a scheduled action. The timer keeps a copy of
+	// the connection's id (a UUID, by value), not the ^Conn, nor conn.id's bytes, both freed if the client closes first.
 	if strings.has_suffix(conn.request.path, "/close-by-timer") {
-		rivet.after(ctx, 300 * time.Millisecond, proc(ctx: ^rivet.Context, vars: ^Vars, conn: ^rivet.Conn) {
-			rivet.socket_close(conn, 1000, "closed by a timer")
-		}, conn)
+		id, _ := uuid.read(conn.id)
+		rivet.after(ctx, 300 * time.Millisecond, proc(ctx: ^rivet.Context, vars: ^Vars, id: uuid.Identifier) {
+			if conn := rivet.conn_by_id(ctx, uuid.to_string_allocated(id, context.temp_allocator)); conn != nil {
+				rivet.socket_close(conn, 1000, "closed by a timer")
+			}
+		}, id)
 	} else if strings.has_suffix(conn.request.path, "/close-by-schedule") {
 		_ = rivet.schedule_after(ctx, close_sockets, 300 * time.Millisecond, rivet.None{}) or_return
 	}

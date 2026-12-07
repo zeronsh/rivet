@@ -73,3 +73,18 @@ server_decodes_every_encoding :: proc(t: ^testing.T) {
 	_, bad := decode_to_server(.Json, transmute([]byte)string(`{"body":{"tag":"Nope","val":{}}}`))
 	testing.expect(t, !bad)
 }
+
+@(test)
+conn_by_id_finds_only_open_connections :: proc(t: ^testing.T) {
+	open := Conn{id = "a", kind = .Raw, connected = true}
+	closed := Conn{id = "b", kind = .Raw, connected = true, closed = true}
+	inspector := Conn{id = "c", kind = .Inspector, connected = true}
+	instance: Instance
+	instance.conns = make([dynamic]^Conn, context.temp_allocator)
+	append(&instance.conns, &open, &closed, &inspector)
+	ctx := Context{instance = &instance}
+	testing.expect_value(t, conn_by_id(&ctx, "a"), &open)
+	testing.expect_value(t, conn_by_id(&ctx, "b"), nil)
+	testing.expect_value(t, conn_by_id(&ctx, "c"), nil)
+	testing.expect_value(t, conn_by_id(&ctx, "d"), nil)
+}
