@@ -58,20 +58,24 @@ on_terminate :: proc "c" (signal: posix.Signal) {
 	saved := posix.errno()
 	defer posix.errno(saved)
 	seen := sync.atomic_add(&signals_seen, 1)
-	if sync.atomic_load(&serving) > 0 {
-		now: posix.timespec
-		posix.clock_gettime(.MONOTONIC, &now)
-		now_ns := i64(now.tv_sec) * 1e9 + i64(now.tv_nsec)
-		if seen > sync.atomic_load(&signals_base) {
-			first := sync.atomic_load(&first_signal_ns)
-			if first == 0 || now_ns - first < SAME_SIGNAL_MS * 1e6 {
-				return // the first again (or one that came with it, on another thread, before it was timed)
-			}
-			pass_on(signal) // a second signal
-			return
-		}
-		sync.atomic_store(&first_signal_ns, now_ns)
+	if sync.atomic_load(&serving) == 0 {
+		// The last envoy serving has been taken off, and the actions before serve are being put back: the signal is
+		// theirs, not a drain's no envoy would do.
+		pass_on(signal)
+		return
 	}
+	now: posix.timespec
+	posix.clock_gettime(.MONOTONIC, &now)
+	now_ns := i64(now.tv_sec) * 1e9 + i64(now.tv_nsec)
+	if seen > sync.atomic_load(&signals_base) {
+		first := sync.atomic_load(&first_signal_ns)
+		if first == 0 || now_ns - first < SAME_SIGNAL_MS * 1e6 {
+			return // the first again (or one that came with it, on another thread, before it was timed)
+		}
+		pass_on(signal) // a second signal
+		return
+	}
+	sync.atomic_store(&first_signal_ns, now_ns)
 	if fd := posix.FD(sync.atomic_load(&signal_write_fd)); fd >= 0 {
 		byte_value := u8(1)
 		posix.write(fd, &byte_value, 1)
@@ -115,9 +119,15 @@ signals_watch :: proc(envoy: ^Envoy) -> bool {
 		sync.atomic_store(&signal_write_fd, i32(w.pipe[1]))
 	}
 	envoy.signal_base = sync.atomic_load(&signals_seen)
-	if len(w.envoys) == 0 {
+	first := len(w.envoys) == 0
+	if first {
 		sync.atomic_store(&signals_base, envoy.signal_base)
 		sync.atomic_store(&first_signal_ns, 0)
+	}
+	append(&w.envoys, envoy)
+	// Counted before serve's handler is installed, which passes a signal on to the action before serve with none serving.
+	sync.atomic_add(&serving, 1)
+	if first {
 		ours := posix.sigaction_t{sa_handler = on_terminate, sa_flags = {.RESTART}}
 		posix.sigemptyset(&ours.sa_mask)
 		for signal in WATCHED {
@@ -134,13 +144,12 @@ signals_watch :: proc(envoy: ^Envoy) -> bool {
 			w.installed[index] = posix.sigaction(signal, &ours, &w.previous[index]) == .OK
 		}
 	}
-	append(&w.envoys, envoy)
-	sync.atomic_add(&serving, 1)
 	return true
 }
 
-// No signal has the envoy drain any more, and nothing of it is touched for one: before it is freed. The last one serving
-// puts back the handlers there were before.
+// No signal has the envoy drain any more, and nothing of it is touched for one: as its session ends, and before it is
+// freed. The last one serving puts back the actions there were before, once it is no longer counted: a signal between
+// the two is passed on to them by serve's handler, rather than taken for a drain no envoy will do.
 @(private)
 signals_unwatch :: proc(envoy: ^Envoy) {
 	w := &signal_watch
