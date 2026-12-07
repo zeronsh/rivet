@@ -1005,7 +1005,7 @@ serve_puts_the_signals_back_without_a_handler_that_blocks_its_thread :: proc(t: 
 		returned_at: i64,
 	}
 	off := Off_Task{registry = &registry, config = test_config(f)}
-	sync.atomic_store(&serve_loops, 1)
+	sync.atomic_add(&serve_one_loop, 1)
 	runner: ^thread.Thread
 	{
 		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
@@ -1018,7 +1018,7 @@ serve_puts_the_signals_back_without_a_handler_that_blocks_its_thread :: proc(t: 
 	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	time.sleep(300 * time.Millisecond) // into the handler
-	sync.atomic_store(&serve_loops, 0)
+	sync.atomic_sub(&serve_one_loop, 1) // its runtime has started
 	envoy := sync.atomic_load(&unwatched_envoy)
 	watching, _, _ := signals_watching(envoy)
 	testing.expect(t, envoy != nil && watching, "a signal has the envoy drain while it serves")
@@ -1080,7 +1080,7 @@ serve_gives_the_actors_their_grace_from_when_it_stops_them :: proc(t: ^testing.T
 		returned_at: i64,
 	}
 	off := Off_Task{registry = &registry, config = test_config(f)}
-	sync.atomic_store(&serve_loops, 1)
+	sync.atomic_add(&serve_one_loop, 1)
 	runner: ^thread.Thread
 	{
 		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
@@ -1092,7 +1092,7 @@ serve_gives_the_actors_their_grace_from_when_it_stops_them :: proc(t: ^testing.T
 
 	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
-	sync.atomic_store(&serve_loops, 0)
+	sync.atomic_sub(&serve_one_loop, 1) // its runtime has started
 	// As the handler begins to block its thread (again), the engine ends the envoy.
 	time.sleep(100 * time.Millisecond)
 	for since := sync.atomic_load(&late_blocking_since); sync.atomic_load(&late_blocking_since) == since; {

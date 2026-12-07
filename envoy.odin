@@ -103,9 +103,10 @@ Serve_Run :: struct {
 	refs:       int,
 }
 
-// The loops serve's own runtime has: 0 for one per core. For tests, which have a handler on serve's own thread with one.
+// For tests, which have a handler on serve's own thread so: while above 0, serve's own runtime has one loop, rather than
+// one per core. Each test that needs it adds one until its serve's runtime has started.
 @(private)
-serve_loops: int
+serve_one_loop: int
 
 @(private)
 serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
@@ -125,7 +126,7 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 		runner = thread.create_and_start_with_poly_data(run, proc(run: ^Serve_Run) {
 			result, err := async.run(proc(run: ^Serve_Run) -> Error {
 				return serve_in_task(run.registry, run.config, run)
-			}, run, async.Options{loops = sync.atomic_load(&serve_loops)})
+			}, run, async.Options{loops = 1 if sync.atomic_load(&serve_one_loop) > 0 else 0})
 			run.result = result if err == nil else Transport_Error.Failed
 			sync.sema_post(&run.ended)
 			release(run)
