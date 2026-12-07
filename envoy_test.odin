@@ -1,0 +1,546 @@
+package rivet
+
+import "base:runtime"
+import "core:bytes"
+import "core:crypto/legacy/sha1"
+import "core:encoding/base64"
+import "core:fmt"
+import "core:net"
+import "core:strings"
+import "core:sync"
+import "core:sys/posix"
+import "core:testing"
+import "core:thread"
+import "core:time"
+import "pkg:github.com/zeronsh/odinlibs/async"
+import "pkg:github.com/zeronsh/odinlibs/bare"
+import "protocol"
+
+// A fake engine on the loopback, on a thread of its own, for an envoy to connect to: it answers the handshake, says Init
+// with the metadata it is given, starts one actor on the first connection, answers every SQLite request with no rows,
+// acknowledges every event, and pings. A test changes how it behaves as it goes, and reads what it saw.
+@(private = "file")
+Fake_Mode :: enum {
+	Normal,
+	Silent, // the connection open stays open, but nothing more is sent on it, and what comes is read and dropped
+	Refuse, // the connection open is closed, and those that come are closed as they come
+	Hold, // the connection open is closed, and those that come are taken and held open without a word
+}
+
+@(private = "file")
+Fake_Engine :: struct {
+	listener:        net.TCP_Socket,
+	port:            int,
+	metadata:        protocol.Protocol_Metadata,
+	actor_id:        string,
+	actor_name:      string,
+	ping_ms:         i64,
+	stop_on_sleep:   bool, // an actor's sleep intent is answered with a stop
+	thread:          ^thread.Thread,
+	mutex:           sync.Mutex,
+	mode:            Fake_Mode,
+	quit:            bool,
+	held:            [dynamic]net.TCP_Socket,
+	// What it saw, by now_ms: 0 if not.
+	keys:            [dynamic]string, // each connection's envoy key, in order
+	connected_at:    i64, // the last connection's Init
+	running_at:      i64,
+	stopping_at:     i64, // the first Stopping on the last connection
+	sleep_intent_at: i64,
+	stopped_at:      i64,
+	closed_at:       i64, // the envoy ended a connection
+	last_ping_at:    i64,
+}
+
+@(private = "file")
+fake_start :: proc(t: ^testing.T, metadata: protocol.Protocol_Metadata) -> ^Fake_Engine {
+	heap := runtime.heap_allocator()
+	f := new(Fake_Engine, heap)
+	f.metadata = metadata
+	f.actor_id = test_actor_id(1)
+	f.actor_name = "drainer"
+	f.ping_ms = 200
+	f.held = make([dynamic]net.TCP_Socket, heap)
+	f.keys = make([dynamic]string, heap)
+	listener, listen_err := net.listen_tcp({net.IP4_Loopback, 0})
+	testing.expect(t, listen_err == nil, "the fake engine listens")
+	bound, _ := net.bound_endpoint(listener)
+	f.listener, f.port = listener, bound.port
+	f.thread = thread.create_and_start_with_poly_data(f, fake_run, context)
+	return f
+}
+
+@(private = "file")
+fake_destroy :: proc(f: ^Fake_Engine) {
+	heap := runtime.heap_allocator()
+	sync.mutex_lock(&f.mutex)
+	f.quit = true
+	sync.mutex_unlock(&f.mutex)
+	thread.destroy(f.thread) // joins it
+	net.close(f.listener)
+	for socket in f.held {
+		net.close(socket)
+	}
+	delete(f.held)
+	for key in f.keys {
+		delete(key, heap)
+	}
+	delete(f.keys)
+	delete(f.actor_id, heap)
+	free(f, heap)
+}
+
+@(private = "file")
+fake_set_mode :: proc(f: ^Fake_Engine, mode: Fake_Mode) {
+	sync.mutex_lock(&f.mutex)
+	f.mode = mode
+	sync.mutex_unlock(&f.mutex)
+}
+
+// Reads what the fake saw, under its lock.
+@(private = "file")
+fake_seen :: proc(f: ^Fake_Engine, look: proc(f: ^Fake_Engine) -> i64) -> i64 {
+	sync.mutex_lock(&f.mutex)
+	defer sync.mutex_unlock(&f.mutex)
+	return look(f)
+}
+
+// Waits for what the fake saw to be set, for as long as `within_ms`: what it is, 0 if it was not.
+@(private = "file")
+fake_wait :: proc(f: ^Fake_Engine, look: proc(f: ^Fake_Engine) -> i64, within_ms: i64) -> i64 {
+	until := now_ms() + within_ms
+	for {
+		if seen := fake_seen(f, look); seen != 0 || now_ms() >= until {
+			return seen
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+}
+
+@(private = "file")
+fake_ready :: proc(socket: net.TCP_Socket, timeout_ms: i32) -> bool {
+	fds := [1]posix.pollfd{{fd = posix.FD(socket), events = {.IN}}}
+	return posix.poll(raw_data(fds[:]), 1, timeout_ms) > 0
+}
+
+@(private = "file")
+fake_run :: proc(f: ^Fake_Engine) {
+	started := false
+	for {
+		sync.mutex_lock(&f.mutex)
+		quit, mode := f.quit, f.mode
+		sync.mutex_unlock(&f.mutex)
+		if quit {
+			return
+		}
+		if !fake_ready(f.listener, 20) {
+			continue
+		}
+		peer, _, accept_err := net.accept_tcp(f.listener)
+		if accept_err != nil {
+			continue
+		}
+		switch mode {
+		case .Refuse:
+			net.close(peer)
+		case .Hold:
+			sync.mutex_lock(&f.mutex)
+			append(&f.held, peer)
+			sync.mutex_unlock(&f.mutex)
+		case .Normal, .Silent:
+			fake_serve(f, peer, &started)
+			net.close(peer)
+		}
+		free_all(context.temp_allocator)
+	}
+}
+
+// One connection, until the envoy ends it, or the test has the fake end it.
+@(private = "file")
+fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
+	buffer := make([dynamic]byte, context.temp_allocator)
+	receive :: proc(peer: net.TCP_Socket, buffer: ^[dynamic]byte, timeout_ms: i32) -> (open: bool) {
+		if !fake_ready(peer, timeout_ms) {
+			return true
+		}
+		chunk: [16 * 1024]byte
+		n, err := net.recv_tcp(peer, chunk[:])
+		if err != nil || n == 0 {
+			return false
+		}
+		append(buffer, ..chunk[:n])
+		return true
+	}
+
+	// The handshake.
+	head_end := -1
+	for tries := 0; head_end < 0; tries += 1 {
+		if tries > 100 || !receive(peer, &buffer, 20) {
+			return
+		}
+		head_end = bytes.index(buffer[:], {'\r', '\n', '\r', '\n'})
+	}
+	head := string(buffer[:head_end])
+	remove_range(&buffer, 0, head_end + 4)
+	key, ws_key: string
+	lines := head
+	for line in strings.split_lines_iterator(&lines) {
+		if strings.has_prefix(line, "GET ") {
+			_, _, query := strings.partition(line, "envoy_key=")
+			key, _, _ = strings.partition(query, "&")
+		}
+		name, _, value := strings.partition(line, ":")
+		if strings.equal_fold(strings.trim_space(name), "sec-websocket-key") {
+			ws_key = strings.trim_space(value)
+		}
+	}
+	hash: sha1.Context
+	sha1.init(&hash)
+	sha1.update(&hash, transmute([]byte)ws_key)
+	sha1.update(&hash, transmute([]byte)string("258EAFA5-E914-47DA-95CA-C5AB0DC85B11"))
+	digest: [sha1.DIGEST_SIZE]byte
+	sha1.final(&hash, digest[:])
+	accept := base64.encode(digest[:], allocator = context.temp_allocator)
+	response := fmt.tprintf("HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: %s\r\nSec-WebSocket-Protocol: rivet\r\n\r\n", accept)
+	if _, err := net.send_tcp(peer, transmute([]byte)response); err != nil {
+		return
+	}
+	sync.mutex_lock(&f.mutex)
+	append(&f.keys, strings.clone(key, runtime.heap_allocator()))
+	f.stopping_at = 0
+	sync.mutex_unlock(&f.mutex)
+
+	next_ping := now_ms()
+	next_command: i64 = 1
+	for {
+		sync.mutex_lock(&f.mutex)
+		quit, mode := f.quit, f.mode
+		sync.mutex_unlock(&f.mutex)
+		if quit || mode == .Refuse || mode == .Hold {
+			return
+		}
+		if mode == .Normal && now_ms() >= next_ping {
+			fake_send(peer, protocol.To_Envoy_Ping{ts = now_ms()})
+			sync.mutex_lock(&f.mutex)
+			f.last_ping_at = now_ms()
+			sync.mutex_unlock(&f.mutex)
+			next_ping = now_ms() + f.ping_ms
+		}
+		if !receive(peer, &buffer, 10) {
+			sync.mutex_lock(&f.mutex)
+			f.closed_at = now_ms()
+			sync.mutex_unlock(&f.mutex)
+			return
+		}
+		for {
+			opcode, payload, size, complete := fake_frame(buffer[:])
+			if !complete {
+				break
+			}
+			defer remove_range(&buffer, 0, size)
+			if opcode == 0x8 {
+				sync.mutex_lock(&f.mutex)
+				f.closed_at = now_ms()
+				sync.mutex_unlock(&f.mutex)
+				return
+			}
+			if opcode != 0x2 || mode == .Silent {
+				continue
+			}
+			message: protocol.To_Rivet
+			if bare.unmarshal(payload, &message, context.temp_allocator) != nil {
+				continue
+			}
+			fake_handle(f, peer, message, started, &next_command)
+		}
+	}
+}
+
+@(private = "file")
+fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_Rivet, started: ^bool, next_command: ^i64) {
+	now := now_ms()
+	#partial switch value in message {
+	case protocol.To_Rivet_Metadata:
+		fake_send(peer, protocol.To_Envoy_Init{metadata = f.metadata})
+		sync.mutex_lock(&f.mutex)
+		f.connected_at = now
+		sync.mutex_unlock(&f.mutex)
+		if !started^ {
+			started^ = true
+			start := protocol.Command_Wrapper {
+				checkpoint = {actor_id = f.actor_id, generation = 1, index = 0},
+				inner = protocol.Command_Start_Actor{config = {name = f.actor_name, create_ts = now}},
+			}
+			fake_send(peer, protocol.To_Envoy_Commands([]protocol.Command_Wrapper{start}))
+		}
+	case protocol.To_Rivet_Stopping:
+		sync.mutex_lock(&f.mutex)
+		if f.stopping_at == 0 {
+			f.stopping_at = now
+		}
+		sync.mutex_unlock(&f.mutex)
+	case protocol.To_Rivet_Events:
+		acked := make([dynamic]protocol.Actor_Checkpoint, context.temp_allocator)
+		stop := false
+		for event in value {
+			append(&acked, event.checkpoint)
+			sync.mutex_lock(&f.mutex)
+			#partial switch inner in event.inner {
+			case protocol.Event_Actor_State_Update:
+				switch _ in inner.state {
+				case protocol.Actor_State_Running:
+					f.running_at = now
+				case protocol.Actor_State_Stopped:
+					f.stopped_at = now
+				}
+			case protocol.Event_Actor_Intent:
+				if _, sleep := inner.intent.(protocol.Actor_Intent_Sleep); sleep && f.sleep_intent_at == 0 {
+					f.sleep_intent_at = now
+					stop = f.stop_on_sleep
+				}
+			}
+			sync.mutex_unlock(&f.mutex)
+		}
+		fake_send(peer, protocol.To_Envoy_Ack_Events{last_event_checkpoints = acked[:]})
+		if stop {
+			command := protocol.Command_Wrapper {
+				checkpoint = {actor_id = f.actor_id, generation = 1, index = next_command^},
+				inner = protocol.Command_Stop_Actor{reason = .Sleep_Intent},
+			}
+			next_command^ += 1
+			fake_send(peer, protocol.To_Envoy_Commands([]protocol.Command_Wrapper{command}))
+		}
+	case protocol.To_Rivet_Kv_Request:
+		data: protocol.Kv_Response_Data
+		switch _ in value.data {
+		case protocol.Kv_Get_Request:
+			data = protocol.Kv_Get_Response{}
+		case protocol.Kv_List_Request:
+			data = protocol.Kv_List_Response{}
+		case protocol.Kv_Put_Request:
+			data = protocol.Kv_Put_Response{}
+		case protocol.Kv_Delete_Request, protocol.Kv_Delete_Range_Request:
+			data = protocol.Kv_Delete_Response{}
+		case protocol.Kv_Drop_Request:
+			data = protocol.Kv_Drop_Response{}
+		}
+		fake_send(peer, protocol.To_Envoy_Kv_Response{request_id = value.request_id, data = data})
+	case protocol.To_Rivet_Sqlite_Exec_Request:
+		fake_send(peer, protocol.To_Envoy_Sqlite_Exec_Response{request_id = value.request_id, data = protocol.Sqlite_Exec_Ok{}})
+	case protocol.To_Rivet_Sqlite_Execute_Request:
+		fake_send(peer, protocol.To_Envoy_Sqlite_Execute_Response{request_id = value.request_id, data = protocol.Sqlite_Execute_Ok{}})
+	case protocol.To_Rivet_Sqlite_Execute_Batch_Request:
+		results := make([]protocol.Sqlite_Execute_Result, len(value.data.statements), context.temp_allocator)
+		fake_send(peer, protocol.To_Envoy_Sqlite_Execute_Batch_Response{request_id = value.request_id, data = protocol.Sqlite_Execute_Batch_Ok{results = results}})
+	}
+}
+
+@(private = "file")
+fake_send :: proc(peer: net.TCP_Socket, message: protocol.To_Envoy) {
+	payload, err := bare.marshal(message, context.temp_allocator)
+	if err != nil {
+		return
+	}
+	frame := make([dynamic]byte, 0, len(payload) + 10, context.temp_allocator)
+	append(&frame, 0x82)
+	switch {
+	case len(payload) < 126:
+		append(&frame, u8(len(payload)))
+	case len(payload) < 65536:
+		append(&frame, 126, u8(len(payload) >> 8), u8(len(payload)))
+	case:
+		append(&frame, 127)
+		for shift := uint(56); ; shift -= 8 {
+			append(&frame, u8(len(payload) >> shift))
+			if shift == 0 {
+				break
+			}
+		}
+	}
+	append(&frame, ..payload)
+	net.send_tcp(peer, frame[:])
+}
+
+// A client's frame at the start of `data`, unmasked in place: whether it is all there yet, and its size.
+@(private = "file")
+fake_frame :: proc(data: []byte) -> (opcode: u8, payload: []byte, size: int, complete: bool) {
+	if len(data) < 2 {
+		return
+	}
+	opcode = data[0] & 0x0F
+	masked := data[1] & 0x80 != 0
+	length := int(data[1] & 0x7F)
+	at := 2
+	switch length {
+	case 126:
+		if len(data) < 4 {
+			return
+		}
+		length = int(data[2]) << 8 | int(data[3])
+		at = 4
+	case 127:
+		if len(data) < 10 {
+			return
+		}
+		length = 0
+		for i in 2 ..< 10 {
+			length = length << 8 | int(data[i])
+		}
+		at = 10
+	}
+	mask: [4]byte
+	if masked {
+		if len(data) < at + 4 {
+			return
+		}
+		copy(mask[:], data[at:at + 4])
+		at += 4
+	}
+	if len(data) < at + length {
+		return
+	}
+	payload = data[at:at + length]
+	if masked {
+		for &b, i in payload {
+			b ~= mask[i % 4]
+		}
+	}
+	return opcode, payload, at + length, true
+}
+
+// An actor id as the engine makes one (rivet_util_id's Id::V1, as text): 19 bytes, a version (1), 16 of a UUID and a
+// label of 2, in 30 base36 digits, least significant first. Its bytes are made from `seed`. On the heap.
+@(private)
+test_actor_id :: proc(seed: u64) -> string {
+	value: [19]byte
+	value[0] = 1
+	for i in 1 ..< 19 {
+		value[i] = u8((seed * 0x9E3779B97F4A7C15) >> (uint(i % 8) * 8)) ~ u8(i * 37)
+	}
+	digits: [30]byte
+	for i in 0 ..< len(digits) {
+		rem: u32
+		#reverse for &b in value {
+			v := rem << 8 | u32(b)
+			b = u8(v / 36)
+			rem = v % 36
+		}
+		digits[i] = u8('0' + rem) if rem < 10 else u8('a' + rem - 10)
+	}
+	return strings.clone(string(digits[:]), runtime.heap_allocator())
+}
+
+// An envoy served on a runtime of its own, on a thread, until the test has it drain (as its task is cancelled).
+@(private = "file")
+Served :: struct {
+	registry:    ^Registry,
+	config:      Config,
+	drain:       bool,
+	result:      Error,
+	returned_at: i64,
+	thread:      ^thread.Thread,
+}
+
+@(private = "file")
+served_start :: proc(s: ^Served) {
+	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Served) {
+		_ = async.run(proc(s: ^Served) {
+			task := async.go(serve, s.registry, s.config)
+			for !sync.atomic_load(&s.drain) {
+				async.sleep(5 * time.Millisecond)
+			}
+			async.cancel(task)
+			s.result, _ = async.await(task)
+			sync.atomic_store(&s.returned_at, now_ms())
+		}, s)
+		async.thread_end()
+	}, context)
+}
+
+// Has the envoy drain, and waits for serve to return, as long as `within_ms`: when it did, 0 if it has not.
+@(private = "file")
+served_drain :: proc(s: ^Served, within_ms: i64) -> (returned_at: i64) {
+	sync.atomic_store(&s.drain, true)
+	until := now_ms() + within_ms
+	for now_ms() < until {
+		if at := sync.atomic_load(&s.returned_at); at != 0 {
+			return at
+		}
+		time.sleep(5 * time.Millisecond)
+	}
+	return sync.atomic_load(&s.returned_at)
+}
+
+// Joins the envoy's thread: once serve has returned (served_drain).
+@(private = "file")
+served_join :: proc(s: ^Served) {
+	thread.destroy(s.thread)
+}
+
+@(private = "file")
+drainer_actor :: Actor(Drainer, None, None){name = "drainer"}
+
+@(private = "file")
+Drainer :: struct {}
+
+@(private = "file")
+Drainer_Vars :: struct {}
+
+@(private = "file")
+test_registry :: proc(registry: ^Registry, hooks: Hooks(Drainer_Vars, None, None), options: Options) {
+	register(registry, drainer_actor, Drainer_Vars, hooks, options)
+}
+
+@(private = "file")
+test_registry_destroy :: proc(registry: ^Registry) {
+	heap := runtime.heap_allocator()
+	for _, definition in registry.definitions {
+		free(definition.hooks.data, heap)
+		delete(definition.actions)
+		delete(definition.guards)
+		delete(definition.action_list)
+		free(definition, heap)
+	}
+	delete(registry.definitions)
+}
+
+@(private = "file")
+test_config :: proc(f: ^Fake_Engine) -> Config {
+	return {endpoint = fmt.tprintf("http://127.0.0.1:%d", f.port), namespace = "default", pool = "default", version = 1}
+}
+
+// A drain begun while the engine is out of reach keeps the engine's drain period once it is reached again: the sweep
+// that asks the actors to sleep waits for the period, from when the drain began, rather than running as the connection
+// comes back.
+@(test)
+drain_keeps_its_pacing_across_a_reconnect :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 8_000, envoy_drain_period = 4_000})
+	defer fake_destroy(f)
+	f.stop_on_sleep = true
+	registry: Registry
+	test_registry(&registry, {}, {sleep_grace_period_ms = 200})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+
+	fake_set_mode(f, .Refuse) // the engine is out of reach
+	time.sleep(100 * time.Millisecond)
+	drain_at := now_ms()
+	sync.atomic_store(&s.drain, true)
+	time.sleep(300 * time.Millisecond)
+	fake_set_mode(f, .Normal) // and back
+
+	stopping := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.stopping_at }, 6_000)
+	testing.expect(t, stopping != 0, "the envoy says it is stopping once the engine is reached again")
+	intent := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.sleep_intent_at }, 12_000)
+	// The sweep is due the drain period and its grace (half the stop threshold here) after the drain began: 8 s.
+	testing.expectf(t, intent != 0 && intent - drain_at >= 7_900, "the sweep waits for the engine's drain period: %d ms after the drain began, reconnected after %d ms", intent - drain_at, stopping - drain_at)
+	testing.expectf(t, stopping != 0 && stopping < intent - 1_000, "reconnected well before the sweep: %d ms, sweep %d ms", stopping - drain_at, intent - drain_at)
+	returned := served_drain(&s, 12_000)
+	testing.expectf(t, returned != 0 && returned - drain_at <= 12_000 + 1_000, "the drain ends by its deadline: %d ms", returned - drain_at)
+	testing.expectf(t, s.result == nil, "serve returns no error: %v", s.result)
+}

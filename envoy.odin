@@ -580,10 +580,8 @@ drain_without_engine :: proc(envoy: ^Envoy) -> bool {
 		return true
 	}
 	if envoy.drain_deadline == 0 {
-		period := max(envoy.metadata.envoy_drain_period, 0) if envoy.has_metadata else 0
-		wait := period + max(envoy.metadata.actor_stop_threshold, 1)
-		envoy.drain_deadline = now + wait
-		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", wait)
+		begin_drain_locked(envoy, now)
+		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", envoy.drain_deadline - now)
 	}
 	if now <= envoy.drain_deadline {
 		return false
@@ -1278,6 +1276,27 @@ request_sleep_locked :: proc(instance: ^Instance) {
 @(private)
 DRAIN_SWEEP_GRACE_MS :: 5_000
 
+// Begins the drain, once, whether the engine is reached or not: a stopping node waits for the engine to stop its actors
+// over the advertised drain period (protocol v10), so a rolling deploy does not wake them all elsewhere at once.
+// Shortly after the period, a sweep asks any actor the engine has not stopped to sleep, and the drain ends once each has
+// had the stop threshold after the period. Without metadata nothing drives the drain, so the sweep runs at once. Both
+// times are kept across reconnects, as RivetKit's envoy keeps them. Called with the envoy's mutex held.
+@(private)
+begin_drain_locked :: proc(envoy: ^Envoy, now: i64) {
+	if envoy.drain_deadline != 0 {
+		return
+	}
+	stop_threshold := max(envoy.metadata.actor_stop_threshold, 1)
+	period, sweep_grace: i64
+	if envoy.has_metadata {
+		period = max(envoy.metadata.envoy_drain_period, 0)
+		sweep_grace = min(DRAIN_SWEEP_GRACE_MS, stop_threshold / 2)
+	}
+	envoy.drain_sweep_at = now + period + sweep_grace
+	envoy.drain_deadline = now + period + stop_threshold
+	log.infof("rivet: draining (engine drain period %d ms)", period)
+}
+
 @(private)
 run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	now := now_ms()
@@ -1286,24 +1305,12 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	async.mutex_lock(&envoy.mutex)
 	defer async.mutex_unlock(&envoy.mutex)
 
-	// A stopping node waits for the engine to stop its actors over the advertised drain period
-	// (protocol v10), so a rolling deploy does not wake them all elsewhere at once. Shortly after
-	// the period, a sweep asks any actor the engine has not stopped to sleep. Without metadata
-	// nothing drives the drain, so the sweep runs at once.
-	if draining && !envoy.stopping_sent {
-		envoy.stopping_sent = true
-		if envoy.drain_deadline == 0 {
-			stop_threshold := max(envoy.metadata.actor_stop_threshold, 1)
-			period, sweep_grace: i64
-			if envoy.has_metadata {
-				period = max(envoy.metadata.envoy_drain_period, 0)
-				sweep_grace = min(DRAIN_SWEEP_GRACE_MS, stop_threshold / 2)
-			}
-			envoy.drain_sweep_at = now + period + sweep_grace
-			envoy.drain_deadline = now + period + stop_threshold
-			log.infof("rivet: draining (engine drain period %d ms)", period)
+	if draining {
+		begin_drain_locked(envoy, now)
+		if !envoy.stopping_sent {
+			envoy.stopping_sent = true
+			enqueue_locked(envoy, protocol.To_Rivet_Stopping{})
 		}
-		enqueue_locked(envoy, protocol.To_Rivet_Stopping{})
 	}
 	sweeping := draining && now >= envoy.drain_sweep_at
 	if draining && !sweeping {
