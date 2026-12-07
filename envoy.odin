@@ -797,7 +797,12 @@ drain_without_engine :: proc(envoy: ^Envoy) -> bool {
 	if now <= envoy.drain_deadline {
 		return false
 	}
-	log.warnf("rivet: the engine was out of reach for the whole drain: ending with %d actors not stopped", len(envoy.instances))
+	log.warnf(
+		"rivet: the engine was out of reach for the whole drain: ending with %d actors not stopped (%d running, %d stopping, whose stop the engine has not acknowledged or whose tasks have not ended)",
+		len(envoy.instances) + len(envoy.retired),
+		len(envoy.instances),
+		len(envoy.retired),
+	)
 	for _, instance in envoy.instances {
 		instance.phase = .Stopped
 		signal_abort(instance)
@@ -1658,7 +1663,15 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 
 	free_retired_locked(envoy)
 
-	if draining && ((len(envoy.instances) == 0 && len(envoy.retired) == 0) || now > envoy.drain_deadline) {
+	if draining && len(envoy.instances) == 0 && len(envoy.retired) == 0 {
+		sync.atomic_store(&envoy.finished, true)
+	} else if draining && now > envoy.drain_deadline {
+		log.warnf(
+			"rivet: the drain reached its deadline: ending with %d actors not stopped (%d running, %d stopping, whose stop the engine has not acknowledged or whose tasks have not ended)",
+			len(envoy.instances) + len(envoy.retired),
+			len(envoy.instances),
+			len(envoy.retired),
+		)
 		sync.atomic_store(&envoy.finished, true)
 	}
 	return next_ms

@@ -37,6 +37,7 @@ Fake_Engine :: struct {
 	actor_name:      string,
 	ping_ms:         i64,
 	stop_on_sleep:   bool, // an actor's sleep intent is answered with a stop
+	no_ack:          bool, // events are not acknowledged
 	thread:          ^thread.Thread,
 	mutex:           sync.Mutex,
 	mode:            Fake_Mode,
@@ -303,7 +304,9 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 			}
 			sync.mutex_unlock(&f.mutex)
 		}
-		fake_send(peer, protocol.To_Envoy_Ack_Events{last_event_checkpoints = acked[:]})
+		if !f.no_ack {
+			fake_send(peer, protocol.To_Envoy_Ack_Events{last_event_checkpoints = acked[:]})
+		}
 		if stop {
 			command := protocol.Command_Wrapper {
 				checkpoint = {actor_id = f.actor_id, generation = 1, index = next_command^},
@@ -437,6 +440,7 @@ test_actor_id :: proc(seed: u64) -> string {
 Served :: struct {
 	registry:    ^Registry,
 	config:      Config,
+	log:         ^Captured_Log, // what the envoy says, if not nil
 	drain:       bool,
 	result:      Error,
 	returned_at: i64,
@@ -445,6 +449,13 @@ Served :: struct {
 
 @(private = "file")
 served_start :: proc(s: ^Served) {
+	logger := context.logger
+	if s.log != nil {
+		s.log.next = context.logger
+		s.log.text = make([dynamic]byte, runtime.heap_allocator())
+		logger = {procedure = captured_log_proc, data = s.log, lowest_level = .Debug}
+	}
+	context.logger = logger
 	s.thread = thread.create_and_start_with_poly_data(s, proc(s: ^Served) {
 		_ = async.run(proc(s: ^Served) {
 			task := async.go(serve, s.registry, s.config)
@@ -477,6 +488,36 @@ served_drain :: proc(s: ^Served, within_ms: i64) -> (returned_at: i64) {
 @(private = "file")
 served_join :: proc(s: ^Served) {
 	thread.destroy(s.thread)
+	if s.log != nil {
+		delete(s.log.text)
+	}
+}
+
+// Keeps what is logged through it, and passes it on.
+@(private = "file")
+Captured_Log :: struct {
+	mutex: sync.Mutex,
+	text:  [dynamic]byte,
+	next:  runtime.Logger,
+}
+
+@(private = "file")
+captured_log_proc :: proc(data: rawptr, level: runtime.Logger_Level, text: string, options: runtime.Logger_Options, location := #caller_location) {
+	c := (^Captured_Log)(data)
+	sync.mutex_lock(&c.mutex)
+	append(&c.text, ..transmute([]byte)text)
+	append(&c.text, '\n')
+	sync.mutex_unlock(&c.mutex)
+	if c.next.procedure != nil && level >= c.next.lowest_level {
+		c.next.procedure(c.next.data, level, text, options, location)
+	}
+}
+
+@(private = "file")
+captured_has :: proc(c: ^Captured_Log, what: string) -> bool {
+	sync.mutex_lock(&c.mutex)
+	defer sync.mutex_unlock(&c.mutex)
+	return strings.contains(string(c.text[:]), what)
 }
 
 @(private = "file")
@@ -676,4 +717,31 @@ lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
 	drain_at := now_ms()
 	returned := served_drain(&s, 3_000)
 	testing.expectf(t, returned != 0 && returned - drain_at <= 500, "with nothing left to stop, the drain ends at once: %d ms", returned - drain_at if returned != 0 else -1)
+}
+
+// A drain that ends without the engine says how many actors it leaves not stopped: those running, and those stopped here
+// whose stop the engine has not acknowledged (it counted the running ones only).
+@(test)
+drain_without_engine_counts_the_actors_stopping_too :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 2_000})
+	defer fake_destroy(f)
+	f.stop_on_sleep, f.no_ack = true, true
+	registry: Registry
+	test_registry(&registry, {}, {sleep_grace_period_ms = 100})
+	defer test_registry_destroy(&registry)
+	captured: Captured_Log
+	s := Served{registry = &registry, config = test_config(f), log = &captured}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	sync.atomic_store(&s.drain, true)
+	// Swept (after 1 s here), and stopped by the engine; its stop is not acknowledged, and then the engine is gone.
+	stopped := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.stopped_at }, 5_000)
+	testing.expect(t, stopped != 0, "the actor stops")
+	fake_set_mode(f, .Refuse)
+	returned := served_drain(&s, 5_000)
+	testing.expect(t, returned != 0, "serve returns")
+	testing.expect(t, captured_has(&captured, "the engine was out of reach for the whole drain: ending with 1 actors not stopped (0 running, 1 stopping"), "the stopping actor is counted")
 }
