@@ -891,6 +891,11 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 		}
 	}
 
+	// Each actor is destroyed once its checks are done. Left, the engine would move it, as its host stops or is lost, to
+	// the next host in the pool, one this probe is about to cut or silence, and a start sent there as that happens is
+	// never acknowledged: the engine counts it a wake failure (start_timeout), which scripts/wake-failures.sh reports.
+	destroy_err := rivet.destroy(handle)
+	check("the actor is destroyed", destroy_err == nil, destroy_err)
 	_ = os.process_terminate(second)
 	_, _ = os.process_wait(second)
 
@@ -978,6 +983,8 @@ drain_without_engine_check :: proc(
 		_ = os.process_kill(fourth)
 		_, _ = os.process_wait(fourth)
 	}
+	destroy_err := rivet.destroy(handle) // before the engine holds the host lost, and moves the actor to the next one
+	check("the actor is destroyed", destroy_err == nil, destroy_err)
 }
 
 // A process whose connection to the engine goes silent without closing (a forwarder that drops everything, and passes on
@@ -1033,6 +1040,8 @@ silent_connection_check :: proc(
 	check("the host whose connection goes silent stops its actors at the engine's lost threshold", lost && threshold_ms > 0 && took <= threshold + time.Second && took >= threshold - 4 * time.Second, took)
 	_, left := said(output, "on a connection still open: leaving it", 0)
 	check("having left the silent connection", left)
+	destroy_err := rivet.destroy(handle)
+	check("the actor is destroyed", destroy_err == nil, destroy_err)
 }
 
 // A TCP forwarder to the engine, on a port of its own, which can be cut: every connection through it ends, and it
