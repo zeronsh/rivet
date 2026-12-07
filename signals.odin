@@ -9,8 +9,9 @@ import "core:thread"
 How serve hears SIGTERM and SIGINT. While any envoy serves, a handler of its own is installed for both (sigaction), and
 the actions there before are put back as the last one returns, as they were: flags, mask, a three-argument handler
 (SA_SIGINFO). A signal ignored as the first began to serve (nohup, a job started in the background) stays ignored. The
-first signal has every envoy serving drain; a second one while they still serve ends the process at once, as the signal
-would without serve (its default action), for whoever will not wait for the drain.
+first signal has every envoy serving drain; a second one while they still serve is passed on to the action there before
+serve, for whoever will not wait for the drain: the default ends the process at once, as the signal would without
+serve, and a handler of the process's own runs.
 
 A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only a count
 and a pipe made once and never closed. A thread of its own, for the life of the process, waits on the pipe and has the
@@ -47,16 +48,24 @@ serving: int // envoys serving
 on_terminate :: proc "c" (signal: posix.Signal) {
 	seen := sync.atomic_add(&signals_seen, 1)
 	if sync.atomic_load(&serving) > 0 && seen > sync.atomic_load(&signals_base) {
-		// A second signal: the process ends now, as the signal ends it by default (on return, as it is blocked while its
-		// handler runs).
-		posix.signal(signal, auto_cast posix.SIG_DFL)
-		posix.raise(signal)
+		pass_on(signal) // a second signal
 		return
 	}
 	if fd := posix.FD(sync.atomic_load(&signal_write_fd)); fd >= 0 {
 		byte_value := u8(1)
 		posix.write(fd, &byte_value, 1)
 	}
+}
+
+// Has the action there before serve take the signal: it is put back, and the signal raised again, which it gets as the
+// handler returns (the signal is blocked while it runs). The default ends the process. The actions before serve are
+// written only while serve's handler is not installed.
+@(private = "file")
+pass_on :: proc "contextless" (signal: posix.Signal) {
+	w := &signal_watch
+	index := 0 if signal == .SIGTERM else 1
+	posix.sigaction(signal, &w.previous[index], nil)
+	posix.raise(signal)
 }
 
 // Has the envoy drain on the next SIGTERM or SIGINT, until signals_unwatch: false, and said, if it cannot.

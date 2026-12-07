@@ -861,7 +861,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 			time.sleep(20 * time.Millisecond)
 		}
 	}
-	outputs: [8]string
+	outputs: [9]string
 	for &output, index in outputs {
 		output = fmt.tprintf("%s.host%d", state, index + 1)
 	}
@@ -937,7 +937,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 
 	drain_without_engine_check(client, environment, outputs[3], host, said, answered)
 	silent_connection_check(client, environment, outputs[4], host, said, answered)
-	signals_check(client, environment, outputs[5], outputs[6], outputs[7], host, said, answered)
+	signals_check(client, environment, outputs[5], outputs[6], outputs[7], outputs[8], host, said, answered)
 
 	if failures > 0 {
 		for output, index in outputs {
@@ -952,13 +952,13 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 
 // SIGTERM and SIGINT while serve runs, and after. A second signal while a process drains ends it at once, for whoever
 // will not wait for the drain (it hosts an actor through a forwarder the probe cuts, so that its drain would wait for
-// the engine for 30 s). Once serve has returned, a signal does what it did before serve: a process that sends itself
+// the engine for 30 s); in one with a SIGTERM handler of its own, the handler runs. Once serve has returned, a signal does what it did before serve: a process that sends itself
 // SIGTERM then ends by it; one with a SIGTERM handler of its own (taking siginfo) has it run, and one that ignores SIGINT
 // ignores it, while serve runs too.
 signals_check :: proc(
 	client: rivet.Client,
 	environment: []string,
-	output_drain, output_after, output_own: string,
+	output_drain, output_after, output_own, output_drain_own: string,
 	host: proc(env: []string, output: string) -> (os.Process, bool),
 	said: proc(output: string, what: string, within: time.Duration) -> (time.Duration, bool),
 	answered: proc(handle: rivet.Handle(Probe, Probe_Input, Probe_Params), within: time.Duration) -> (Stats, time.Duration, bool),
@@ -966,43 +966,62 @@ signals_check :: proc(
 	upstream := client.endpoint
 	upstream = strings.trim_prefix(upstream, "http://")
 	upstream = strings.trim_suffix(upstream, "/")
-	forwarder, forwarding := forwarder_start(upstream)
-	check("a forwarder to the engine starts", forwarding, upstream)
-	if !forwarding {
-		return
-	}
-	defer forwarder_destroy(forwarder)
-	env := make([dynamic]string, context.temp_allocator)
+	base := make([dynamic]string, context.temp_allocator)
 	for value in environment {
 		if !strings.has_prefix(value, "RIVET_ENDPOINT=") && !strings.has_prefix(value, "RIVET_ENVOY_STATE=") {
-			append(&env, value)
+			append(&base, value)
 		}
 	}
-	append(&env, "RIVET_PROBE_ROLE=host", fmt.tprintf("RIVET_ENDPOINT=http://127.0.0.1:%d", forwarder.port))
-	draining_host, started := host(env[:], output_drain)
-	check("a host process connected through the forwarder starts", started)
-	if started {
+	for own in ([]bool{false, true}) {
+		forwarder, forwarding := forwarder_start(upstream)
+		check("a forwarder to the engine starts", forwarding, upstream)
+		if !forwarding {
+			return
+		}
+		defer forwarder_destroy(forwarder)
+		env := make([dynamic]string, context.temp_allocator)
+		append(&env, ..base[:])
+		append(&env, "RIVET_PROBE_ROLE=host", fmt.tprintf("RIVET_ENDPOINT=http://127.0.0.1:%d", forwarder.port))
+		if own {
+			append(&env, "RIVET_PROBE_SIGNALS=own")
+		}
+		output := output_drain_own if own else output_drain
+		draining_host, started := host(env[:], output)
+		check("a host process connected through the forwarder starts", started)
+		if !started {
+			continue
+		}
 		handle := rivet.get_or_create(client, probe, fmt.tprintf("second-signal-%d", time.to_unix_nanoseconds(time.now())))
 		_, _, reached := answered(handle, 30 * time.Second)
 		check("an actor answers from the host behind the forwarder", reached)
 		forwarder_cut(forwarder, hold = true)
 		_ = os.process_terminate(draining_host) // SIGTERM
-		_, waiting := said(output_drain, "waiting up to ", 10 * time.Second)
+		_, waiting := said(output, "waiting up to ", 10 * time.Second)
 		check("told to stop with the engine out of reach, the host drains, waiting for it", waiting)
 		_ = os.process_terminate(draining_host) // and again
 		again := time.tick_now()
-		ended, wait_err := os.process_wait(draining_host, 5 * time.Second)
-		took := time.tick_since(again)
-		check("a second SIGTERM ends it at once (within 1 s), by the signal", wait_err == nil && ended.exited && ended.signal == int(posix.Signal.SIGTERM) && took < time.Second, fmt.tprint(ended, took))
-		if wait_err != nil {
-			_ = os.process_kill(draining_host)
-			_, _ = os.process_wait(draining_host)
+		if !own {
+			ended, wait_err := os.process_wait(draining_host, 5 * time.Second)
+			took := time.tick_since(again)
+			check("a second SIGTERM ends it at once (within 1 s), by the signal", wait_err == nil && ended.exited && ended.signal == int(posix.Signal.SIGTERM) && took < time.Second, fmt.tprint(ended, took))
+			if wait_err != nil {
+				_ = os.process_kill(draining_host)
+				_, _ = os.process_wait(draining_host)
+			}
+		} else {
+			_, handled := said(output, "own SIGTERM handler: with its siginfo", time.Second)
+			ended, wait_err := os.process_wait(draining_host, 500 * time.Millisecond)
+			check("in a host with a SIGTERM handler of its own, a second SIGTERM runs it (within 1 s), with its siginfo, and the host goes on draining", handled && wait_err != nil, ended)
+			if wait_err != nil {
+				_ = os.process_kill(draining_host)
+				_, _ = os.process_wait(draining_host)
+			}
 		}
 		destroy_err := rivet.destroy(handle)
 		check("the actor is destroyed", destroy_err == nil, destroy_err)
 	}
 
-	env = make([dynamic]string, context.temp_allocator)
+	env := make([dynamic]string, context.temp_allocator)
 	for value in environment {
 		if !strings.has_prefix(value, "RIVET_ENVOY_STATE=") {
 			append(&env, value)
