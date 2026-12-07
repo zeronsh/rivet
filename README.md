@@ -90,7 +90,7 @@ handle := rivet.get_or_create(client, counter.actor, "default")
 count, err := rivet.call(handle, counter.increment, {amount = 1})
 ```
 
-`serve` hosts the actors until the process is told to stop (SIGTERM or SIGINT), and then drains: the engine moves the actors elsewhere, and `serve` returns once they have stopped, or once the drain's deadline (the engine's drain period and stop threshold, 30 s unless set, from the signal) has passed. A second SIGTERM or SIGINT during the drain ends the process at once. Once `serve` has returned, the signals do what they did before it.
+`serve` hosts the actors until the process is told to stop (SIGTERM or SIGINT), and then drains: the engine moves the actors elsewhere, and `serve` returns once they have stopped, or as the drain's deadline (the engine's drain period and stop threshold, 30 s unless set, from the signal) passes, with the actors not stopped then aborted (see [Handlers are tasks](#handlers-are-tasks) for one that blocks its thread). A second SIGTERM or SIGINT during the drain ends the process at once. Once `serve` has returned, the signals do what they did before it.
 
 A `^rivet.Conn` handed to a hook or handler is good until its connection closes: it is freed once `on_disconnect` has returned for it. Code that runs later, from a timer, a scheduled action, a background task or another connection's handler, keeps a copy of `conn.id` (whose bytes are freed with it too) and looks the connection up with `rivet.conn_by_id(ctx, id)`, which is nil once it has closed; `rivet.conns(ctx)` lists those open.
 
@@ -106,7 +106,7 @@ Every actor's hooks, actions and background tasks run as tasks of [odinlibs/asyn
 
 An action's timeout (`action_timeout_ms`) is also its task's deadline. When it passes, the engine is told the action timed out (408), and whatever the handler is waiting on through async (`async.sleep`, `http.fetch`, a websocket, a call to another actor, a lock) ends at once with a timeout, so that the actor's next action is not held up behind it. Lifecycle hooks are timed the same way, and a stop or sleep cancels an actor's background tasks.
 
-A handler that blocks its thread instead (`time.sleep`, a synchronous library, long computation) holds up the other tasks that share that thread until it returns. Give such work to `async.blocking`, which runs it on a pool thread while the task waits.
+A handler that blocks its thread instead (`time.sleep`, a synchronous library, long computation) holds up the other tasks that share that thread until it returns. Give such work to `async.blocking`, which runs it on a pool thread while the task waits. As `serve` ends, the actors still running are aborted, and their tasks waited for 1 s more: one that still blocks its thread then is left running, and `serve` returns `.Timed_Out` without freeing the envoy or the actors, which that task may still use (they are leaked, as is the state file's lock; the registry must outlive them).
 
 ## Development
 

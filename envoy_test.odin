@@ -27,6 +27,8 @@ Fake_Mode :: enum {
 	// next is served as Normal
 	Refuse, // the connection open is closed, and those that come are closed as they come
 	Hold, // the connection open is closed, and those that come are taken and held open without a word
+	Close, // the connection open is closed as the engine closes one whose pool is gone, which ends the envoy (and so
+	// are those that come)
 }
 
 @(private = "file")
@@ -157,7 +159,7 @@ fake_run :: proc(f: ^Fake_Engine) {
 			continue
 		}
 		switch mode {
-		case .Refuse:
+		case .Refuse, .Close:
 			net.close(peer)
 		case .Hold:
 			sync.mutex_lock(&f.mutex)
@@ -234,6 +236,14 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 		quit, mode := f.quit, f.mode
 		sync.mutex_unlock(&f.mutex)
 		if quit || mode == .Refuse || mode == .Hold {
+			return
+		}
+		if mode == .Close {
+			reason := "pool.not_found"
+			frame := make([dynamic]byte, 0, 4 + len(reason), context.temp_allocator)
+			append(&frame, 0x88, u8(2 + len(reason)), 0x03, 0xF3) // 1011
+			append(&frame, ..transmute([]byte)reason)
+			net.send_tcp(peer, frame[:])
 			return
 		}
 		if mode == .Normal && now_ms() >= next_ping {
@@ -835,4 +845,66 @@ orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
 	testing.expect(t, returned != 0, "serve returns")
 	written, read_err := os.read_entire_file(path, context.temp_allocator)
 	testing.expect(t, read_err == nil && !strings.contains(string(written), refused), "the state file no longer has it")
+}
+
+@(private = "file")
+blocked_run_ended: i64
+
+// A handler that blocks its thread as its actor is aborted (here for 4 s), and goes on past the end of serve: serve,
+// called off a task, aborts the actors as it ends, waits ACTOR_TASKS_GRACE_MS for their tasks, and then returns without
+// that one, with .Timed_Out, rather than wait for it for as long as it blocks (for ever, it may be).
+@(test)
+serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		async.sleep(60 * time.Second) // until the actor is aborted
+		time.sleep(4 * time.Second) // and then blocks its thread
+		sync.atomic_store(&blocked_run_ended, now_ms())
+	}}, {})
+	defer test_registry_destroy(&registry)
+	// What serve says goes here only: that it leaves a task behind is said as an error, which would fail the test.
+	captured := Captured_Log{text = make([dynamic]byte, runtime.heap_allocator())}
+	defer delete(captured.text)
+	Off_Task :: struct {
+		registry:    ^Registry,
+		config:      Config,
+		result:      Error,
+		returned_at: i64,
+	}
+	off := Off_Task{registry = &registry, config = test_config(f)}
+	runner: ^thread.Thread
+	{
+		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
+		runner = thread.create_and_start_with_poly_data(&off, proc(off: ^Off_Task) {
+			off.result = serve(off.registry, off.config) // off a task
+			sync.atomic_store(&off.returned_at, now_ms())
+		}, context)
+	}
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	time.sleep(300 * time.Millisecond) // into the handler, and past the start's schedule pass
+	closed := now_ms()
+	fake_set_mode(f, .Close) // the engine ends the envoy, and serve with it
+	until := closed + 3_500
+	for sync.atomic_load(&off.returned_at) == 0 && now_ms() < until {
+		time.sleep(5 * time.Millisecond)
+	}
+	returned := sync.atomic_load(&off.returned_at)
+	testing.expectf(t, returned != 0 && returned - closed <= ACTOR_TASKS_GRACE_MS + 1_000, "serve returns once the handler has had its grace: %d ms", returned - closed if returned != 0 else -1)
+	testing.expect(t, returned != 0 && sync.atomic_load(&blocked_run_ended) == 0, "without the handler, still blocking")
+	result, is_transport := off.result.(Transport_Error)
+	testing.expectf(t, is_transport && result == .Timed_Out, "saying so: %v", off.result)
+	testing.expect(t, captured_has(&captured, "serve returns with the actors' tasks still running"), "and saying so")
+
+	// The handler ends after the test's asserts; the registry it uses is the test's, so the test waits for it.
+	ended := false
+	for start := now_ms(); !ended && now_ms() - start < 10_000; {
+		ended = sync.atomic_load(&blocked_run_ended) != 0
+		time.sleep(10 * time.Millisecond)
+	}
+	time.sleep(500 * time.Millisecond) // and for its runtime to wind down
+	thread.destroy(runner)
 }

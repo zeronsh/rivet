@@ -65,23 +65,99 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 // Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: the drain lasts no
 // longer than the engine's drain period and stop threshold (30 s unless set) from when it is told to stop, and with the
 // engine out of reach it waits for it until then, and ends without it. A second signal during the drain ends the process
-// at once; once serve has returned, the signals do what they did before it (signals.odin). Every actor's jobs and tasks run as async tasks:
-// called off a task, it starts a runtime for them (async.run), and returns once everything in it has ended.
+// at once; once serve has returned, the signals do what they did before it (signals.odin).
+//
+// Every actor's jobs and tasks run as async tasks: called off a task, serve starts a runtime for them (async.run) on a
+// thread of its own, and called on one, it uses the caller's. When serve ends, whatever of the actors still runs is
+// aborted, and its tasks, whose waits through async end at once, are waited for ACTOR_TASKS_GRACE_MS. A handler that
+// blocks its thread past that (time.sleep, a synchronous library, a loop) is left running: serve returns without it,
+// with .Timed_Out, and leaves (leaks) the envoy and the actors, and their lock on the state file, rather than free them
+// under it. The registry must then outlive it. Called on a task, the caller's runtime still waits for such a handler
+// before async.run returns; and a handler that blocks the very thread serve's task is on holds serve too.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !async.in_task() {
-		result, err := async.run(serve, registry, config)
-		if err != nil {
-			return Transport_Error.Failed
-		}
-		return result
+		return serve_on_thread(registry, config)
 	}
+	return serve_in_task(registry, config, nil)
+}
+
+// How long, once the actors that still run are aborted as serve ends, their tasks are waited for. Those that wait through
+// async end at once; one that blocks its thread is left running after this.
+@(private)
+ACTOR_TASKS_GRACE_MS :: 1_000
+
+// serve off a task: async.run on a thread of its own, which a handler that blocks its thread keeps from returning (it
+// waits for every task), and which is left behind then.
+@(private)
+Serve_Run :: struct {
+	registry:   ^Registry,
+	config:     Config,
+	result:     Error,
+	ended:      sync.Sema, // posted as async.run has returned
+	give_up_at: i64, // mono_ms, atomic: once the session has ended, when the runtime is no longer waited for
+	refs:       int,
+}
+
+@(private)
+serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
+	heap := runtime.heap_allocator()
+	run := new(Serve_Run, heap)
+	run.registry, run.config, run.refs = registry, config, 2
+	release :: proc(run: ^Serve_Run) {
+		if sync.atomic_sub(&run.refs, 1) == 1 {
+			free(run, runtime.heap_allocator())
+		}
+	}
+	runner: ^thread.Thread
+	{
+		// The thread runs in the caller's context, but is the heap's: it may be left behind.
+		caller := context
+		context.allocator = heap
+		runner = thread.create_and_start_with_poly_data(run, proc(run: ^Serve_Run) {
+			result, err := async.run(proc(run: ^Serve_Run) -> Error {
+				return serve_in_task(run.registry, run.config, run)
+			}, run)
+			run.result = result if err == nil else Transport_Error.Failed
+			sync.sema_post(&run.ended)
+			release(run)
+		}, caller)
+	}
+	if runner == nil {
+		release(run)
+		release(run)
+		return .Failed
+	}
+	for {
+		if sync.sema_wait_with_timeout(&run.ended, 50 * time.Millisecond) {
+			thread.destroy(runner) // joins it: it has posted
+			result := run.result
+			release(run)
+			return result
+		}
+		if at := sync.atomic_load(&run.give_up_at); at != 0 && mono_ms() >= at {
+			log.errorf("rivet: serve returns with the actors' tasks still running, left behind: a handler blocks its thread")
+			release(run) // the thread, and what it holds, are left
+			return .Timed_Out
+		}
+	}
+}
+
+@(private)
+serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> Error {
 	heap := runtime.heap_allocator()
 	envoy := new(Envoy, heap)
-	defer free(envoy, heap)
+	// Left, with everything it holds, if an actor's task is still running as serve returns (end_actors).
+	left := false
+	defer if !left {
+		free(envoy, heap)
+	}
 	envoy.registry = registry
 	envoy.config = config
+	envoy.run = run
 	opened := state_open(envoy)
-	defer state_close(envoy)
+	defer if !left {
+		state_close(envoy)
+	}
 	if !opened {
 		return .Failed
 	}
@@ -94,7 +170,7 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	envoy.streams = make(map[Tunnel_Key]^Response_Stream, heap)
 	envoy.outbox = make([dynamic][]byte, 0, 16, heap)
 	envoy.retired = make([dynamic]^Instance, heap)
-	defer {
+	defer if !left {
 		delete(envoy.instances)
 		delete(envoy.live)
 		delete(envoy.pending)
@@ -107,12 +183,14 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !session_wait_init(&envoy.waiter) {
 		return .Failed
 	}
-	defer session_wait_destroy(&envoy.waiter)
+	defer if !left {
+		session_wait_destroy(&envoy.waiter)
+	}
 	if !signals_watch(envoy) {
 		log.error("rivet: cannot watch for SIGTERM and SIGINT")
 		return .Failed
 	}
-	defer signals_unwatch(envoy) // before the envoy is freed
+	defer signals_unwatch(envoy) // before the envoy is freed, and as serve returns either way
 	// The engine's connection is kept on a thread of its own, as is the watch for signals (signals.odin): never held up
 	// by a handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of
 	// that loop. The actors' jobs and tasks are started in this runtime.
@@ -122,11 +200,15 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	session := thread.create_and_start_with_poly_data(envoy, proc(envoy: ^Envoy) {
 		async.use_runtime(envoy.runtime)
 		envoy.result = keep_session(envoy)
+		if run := envoy.run; run != nil {
+			// Should serve's task be held up (a handler blocking its thread), serve_on_thread returns without it then.
+			sync.atomic_store(&run.give_up_at, mono_ms() + ACTOR_TASKS_GRACE_MS + 500)
+		}
 		async.thread_end()
 		async.sema_post(&envoy.session_done)
 	}, context)
 	if session == nil {
-		end_actors(envoy)
+		left = !end_actors(envoy)
 		return .Failed
 	}
 	if async.sema_wait(&envoy.session_done) != nil {
@@ -137,17 +219,21 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		async.sema_wait(&envoy.session_done)
 	}
 	thread.destroy(session) // joins it: it has posted already
-	end_actors(envoy)
+	if !end_actors(envoy) {
+		left = true
+		return .Timed_Out
+	}
 	return envoy.result
 }
 
 // Once the session has ended, stops whatever of the actors still runs, and waits for it to end, before the envoy is
 // freed: their jobs and tasks are the runtime's, and would outlive serve. A drain that reached its deadline, with the
 // engine or without it, leaves actors not stopped: each is aborted (its background tasks are cancelled, and so is its
-// running job, whose waits end at once), and freed once none of its tasks runs. A handler that blocks its thread
-// rather than waiting through async is waited for, as async.run would wait for it.
+// running job, whose waits end at once), and freed once none of its tasks runs. A handler that blocks its thread rather
+// than waiting through async is waited for ACTOR_TASKS_GRACE_MS: false if one still runs then, and nothing of the actors
+// is freed (serve leaves the envoy too).
 @(private)
-end_actors :: proc(envoy: ^Envoy) {
+end_actors :: proc(envoy: ^Envoy) -> (ended: bool) {
 	async.mutex_lock(&envoy.mutex)
 	for _, instance in envoy.instances {
 		append(&envoy.retired, instance)
@@ -160,21 +246,20 @@ end_actors :: proc(envoy: ^Envoy) {
 	async.mutex_unlock(&envoy.mutex)
 	async.shield() // serve's task may be cancelled: this wait is not
 	started := mono_ms()
-	said := false
 	for {
 		running := sync.atomic_load(&envoy.actor_tasks)
 		if running == 0 {
 			break
+		}
+		if mono_ms() - started >= ACTOR_TASKS_GRACE_MS {
+			log.errorf("rivet: %d of the actors' tasks have not ended %d ms after they were stopped (a handler that blocks its thread): serve returns without them, leaving what they use", running, ACTOR_TASKS_GRACE_MS)
+			return false
 		}
 		async.mutex_lock(&envoy.mutex)
 		for instance in envoy.retired {
 			async.cancel(instance.job) // the one running now, which may have started since
 		}
 		async.mutex_unlock(&envoy.mutex)
-		if !said && mono_ms() - started >= 1_000 {
-			said = true
-			log.warnf("rivet: waiting for %d of the actors' tasks to end", running)
-		}
 		async.sleep(5 * time.Millisecond)
 	}
 	async.mutex_lock(&envoy.mutex)
@@ -184,6 +269,7 @@ end_actors :: proc(envoy: ^Envoy) {
 	}
 	clear(&envoy.retired)
 	async.mutex_unlock(&envoy.mutex)
+	return true
 }
 
 // Connects to the engine and keeps the connection, reconnecting with a backoff, until the envoy has finished.
@@ -410,6 +496,7 @@ Envoy :: struct {
 	key:             string,
 	waiter:          Session_Wait, // the session's: the engine's socket, wakes, timers
 	signal_base:     int, // signals seen as it began to serve: one more has it drain (signals.odin)
+	run:             ^Serve_Run, // serve's, off a task; nil on one
 	runtime:         async.Runtime_Handle, // serve's: where the session thread starts the actors' jobs
 	session_done:    async.Sema, // posted by the session thread as it ends
 	result:          Error, // what the session thread ended with
