@@ -544,3 +544,30 @@ drain_keeps_its_pacing_across_a_reconnect :: proc(t: ^testing.T) {
 	testing.expectf(t, returned != 0 && returned - drain_at <= 12_000 + 1_000, "the drain ends by its deadline: %d ms", returned - drain_at)
 	testing.expectf(t, s.result == nil, "serve returns no error: %v", s.result)
 }
+
+@(private = "file")
+long_run_ended: bool
+
+// A drain that reaches its deadline with an actor not stopped (the engine never stopped it) ends its tasks, and waits for
+// them, before serve returns and frees what they use: here its run handler, waiting through async.
+@(test)
+drain_at_its_deadline_ends_the_actors_tasks_before_serve_returns :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		async.sleep(60 * time.Second) // until the actor is aborted
+		sync.atomic_store(&long_run_ended, true)
+	}}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	drain_at := now_ms()
+	returned := served_drain(&s, 5_000)
+	testing.expectf(t, returned != 0 && returned - drain_at <= 1_000 + 500, "the drain ends by its deadline, 1000 ms: %d ms", returned - drain_at if returned != 0 else -1)
+	testing.expect(t, sync.atomic_load(&long_run_ended), "the actor's run handler ended before serve returned")
+}

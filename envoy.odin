@@ -143,6 +143,7 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 			async.sema_wait(&envoy.session_done)
 			thread.destroy(session)
 		}
+		end_actors(envoy)
 		return .Failed
 	}
 	if async.sema_wait(&envoy.session_done) != nil {
@@ -154,7 +155,53 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	}
 	thread.destroy(session) // joins it: it has posted already
 	stop_watching_signals(envoy, signals)
+	end_actors(envoy)
 	return envoy.result
+}
+
+// Once the session has ended, stops whatever of the actors still runs, and waits for it to end, before the envoy is
+// freed: their jobs and tasks are the runtime's, and would outlive serve. A drain that reached its deadline, with the
+// engine or without it, leaves actors not stopped: each is aborted (its background tasks are cancelled, and so is its
+// running job, whose waits end at once), and freed once none of its tasks runs. A handler that blocks its thread
+// rather than waiting through async is waited for, as async.run would wait for it.
+@(private)
+end_actors :: proc(envoy: ^Envoy) {
+	async.mutex_lock(&envoy.mutex)
+	for _, instance in envoy.instances {
+		append(&envoy.retired, instance)
+	}
+	clear(&envoy.instances)
+	for instance in envoy.retired {
+		instance.phase = .Stopped
+		signal_abort(instance)
+	}
+	async.mutex_unlock(&envoy.mutex)
+	async.shield() // serve's task may be cancelled: this wait is not
+	started := now_ms()
+	said := false
+	for {
+		running := sync.atomic_load(&envoy.actor_tasks)
+		if running == 0 {
+			break
+		}
+		async.mutex_lock(&envoy.mutex)
+		for instance in envoy.retired {
+			async.cancel(instance.job) // the one running now, which may have started since
+		}
+		async.mutex_unlock(&envoy.mutex)
+		if !said && now_ms() - started >= 1_000 {
+			said = true
+			log.warnf("rivet: waiting for %d of the actors' tasks to end", running)
+		}
+		async.sleep(5 * time.Millisecond)
+	}
+	async.mutex_lock(&envoy.mutex)
+	for instance in envoy.retired {
+		delete_key(&envoy.live, instance.serial)
+		free_instance(instance)
+	}
+	clear(&envoy.retired)
+	async.mutex_unlock(&envoy.mutex)
 }
 
 // Connects to the engine and keeps the connection, reconnecting with a backoff, until the envoy has finished.
@@ -255,6 +302,7 @@ Envoy :: struct {
 	instances:       map[string]^Instance,
 	live:            map[u64]^Instance,
 	retired:         [dynamic]^Instance,
+	actor_tasks:     int, // the actors' root tasks (mailboxes, background tasks) not ended: atomic, see end_actors
 	next_serial:     u64,
 	pending:         map[u32]^Pending,
 	next_request_id: u32,
@@ -927,6 +975,11 @@ round_trip :: proc(envoy: ^Envoy, message: ^protocol.To_Rivet, request_id: ^u32)
 	pending := new(Pending, heap)
 	defer free(pending, heap)
 	async.mutex_lock(&envoy.mutex)
+	if sync.atomic_load(&envoy.finished) {
+		// The session has ended, or is ending: nothing would answer.
+		async.mutex_unlock(&envoy.mutex)
+		return {}, .Disconnected
+	}
 	id := envoy.next_request_id
 	envoy.next_request_id += 1
 	envoy.pending[id] = pending
@@ -1182,7 +1235,13 @@ push_job :: proc(instance: ^Instance, job: Job) {
 	sync.atomic_store(&instance.last_active_ms, now_ms())
 	if submit {
 		// The mailbox's own task, of the runtime: not of whatever pushed the job, whose deadline must not end it.
-		async.detach(async.go_root(run_mailbox, instance))
+		sync.atomic_add(&instance.envoy.actor_tasks, 1)
+		mailbox := async.go_root(run_mailbox, instance)
+		if mailbox == {} {
+			sync.atomic_sub(&instance.envoy.actor_tasks, 1)
+			log.errorf("rivet: %s %s: no runtime to run its jobs on", instance.ctx.name, instance.ctx.actor_id)
+		}
+		async.detach(mailbox)
 	}
 }
 
@@ -1227,6 +1286,7 @@ run_mailbox :: proc(instance: ^Instance) {
 		sync.atomic_store(&instance.last_active_ms, now_ms())
 	}
 	wake(envoy)
+	sync.atomic_sub(&envoy.actor_tasks, 1) // the last it does: the envoy may be freed once none is left
 }
 
 @(private)
