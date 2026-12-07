@@ -581,6 +581,12 @@ inspector_checks :: proc(client: rivet.Client, actor_id: string) {
 	check("inspector summary over the gateway", summary_err == nil && summary.status == 200 && strings.contains(body, `"rpcs"`) && strings.contains(body, `"ping"`), body)
 }
 
+// A host's own SIGTERM handler (RIVET_PROBE_SIGNALS=own), which says whether it was given the signal's siginfo.
+own_sigterm :: proc "c" (signal: posix.Signal, info: ^posix.siginfo_t, _: rawptr) {
+	text := "own SIGTERM handler: with its siginfo\n" if info != nil && info.si_signo == .SIGTERM else "own SIGTERM handler: without its siginfo\n"
+	posix.write(1, raw_data(text), len(text))
+}
+
 main :: proc() {
 	context.logger = log.create_console_logger(.Info, {.Level, .Time})
 	os.set_env("_RIVET_TEST_INSPECTOR_TOKEN", INSPECTOR_TOKEN)
@@ -596,15 +602,36 @@ main :: proc() {
 	switch os.get_env("RIVET_PROBE_ROLE", context.temp_allocator) {
 	case "host":
 		// One of crash_takeover_scenario's processes: it hosts the probe's actors, and nothing else, until killed.
+		own := os.get_env("RIVET_PROBE_SIGNALS", context.temp_allocator) == "own"
+		if own {
+			// SIGTERM has a handler of the process's own, which takes its siginfo, and SIGINT is ignored: serve leaves
+			// the one ignored, and puts the other back as it was.
+			action := posix.sigaction_t{sa_sigaction = own_sigterm, sa_flags = {.SIGINFO, .RESTART}}
+			posix.sigemptyset(&action.sa_mask)
+			posix.sigaction(.SIGTERM, &action, nil)
+			posix.signal(.SIGINT, auto_cast posix.SIG_IGN)
+		}
 		if err := rivet.serve(&registry, config); err != nil {
 			fmt.eprintln("serve:", rivet.error_string(err))
 			os.exit(1)
 		}
 		if os.get_env("RIVET_PROBE_AFTER_SERVE", context.temp_allocator) == "terminate" {
-			// SIGTERM once serve has returned: it does what it did before serve, its default (the process ends).
+			// SIGTERM once serve has returned: it does what it did before serve, its default (the process ends), or the
+			// process's own handler.
 			fmt.println("serve returned")
+			if own {
+				action: posix.sigaction_t
+				posix.sigaction(.SIGTERM, nil, &action)
+				if action.sa_sigaction == own_sigterm && .SIGINFO in action.sa_flags {
+					fmt.println("SIGTERM's action after serve: its own, with SA_SIGINFO")
+				}
+			}
 			posix.raise(.SIGTERM)
 			fmt.println("still running after SIGTERM")
+			if own {
+				posix.raise(.SIGINT)
+				fmt.println("still running after SIGINT")
+			}
 		}
 		return
 	}
@@ -834,7 +861,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 			time.sleep(20 * time.Millisecond)
 		}
 	}
-	outputs: [7]string
+	outputs: [8]string
 	for &output, index in outputs {
 		output = fmt.tprintf("%s.host%d", state, index + 1)
 	}
@@ -910,7 +937,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 
 	drain_without_engine_check(client, environment, outputs[3], host, said, answered)
 	silent_connection_check(client, environment, outputs[4], host, said, answered)
-	signals_check(client, environment, outputs[5], outputs[6], host, said, answered)
+	signals_check(client, environment, outputs[5], outputs[6], outputs[7], host, said, answered)
 
 	if failures > 0 {
 		for output, index in outputs {
@@ -926,11 +953,12 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 // SIGTERM and SIGINT while serve runs, and after. A second signal while a process drains ends it at once, for whoever
 // will not wait for the drain (it hosts an actor through a forwarder the probe cuts, so that its drain would wait for
 // the engine for 30 s). Once serve has returned, a signal does what it did before serve: a process that sends itself
-// SIGTERM then ends by it.
+// SIGTERM then ends by it; one with a SIGTERM handler of its own (taking siginfo) has it run, and one that ignores SIGINT
+// ignores it, while serve runs too.
 signals_check :: proc(
 	client: rivet.Client,
 	environment: []string,
-	output_drain, output_after: string,
+	output_drain, output_after, output_own: string,
 	host: proc(env: []string, output: string) -> (os.Process, bool),
 	said: proc(output: string, what: string, within: time.Duration) -> (time.Duration, bool),
 	answered: proc(handle: rivet.Handle(Probe, Probe_Input, Probe_Params), within: time.Duration) -> (Stats, time.Duration, bool),
@@ -996,6 +1024,28 @@ signals_check :: proc(
 	if wait_err != nil {
 		_ = os.process_kill(after)
 		_, _ = os.process_wait(after)
+	}
+
+	append(&env, "RIVET_PROBE_SIGNALS=own")
+	own, own_started := host(env[:], output_own)
+	check("a host process with a SIGTERM handler of its own, and SIGINT ignored, starts", own_started)
+	if !own_started {
+		return
+	}
+	_, connected = said(output_own, "rivet: connected to", 30 * time.Second)
+	check("it connects to the engine", connected)
+	posix.kill(posix.pid_t(own.pid), .SIGINT)
+	_, drained := said(output_own, "rivet: draining", time.Second)
+	check("SIGINT, ignored before serve, is ignored while serve runs", !drained)
+	_ = os.process_terminate(own) // SIGTERM: it drains, hosting nothing, at once
+	ended, wait_err = os.process_wait(own, 10 * time.Second)
+	text, _ := os.read_entire_file(output_own, context.temp_allocator)
+	output := string(text)
+	check("told to stop, serve returns, and puts back the process's SIGTERM handler as it was", wait_err == nil && strings.contains(output, "serve returned") && strings.contains(output, "SIGTERM's action after serve: its own, with SA_SIGINFO"), output)
+	check("a SIGTERM after that runs the handler, with its siginfo, and SIGINT is still ignored", wait_err == nil && strings.contains(output, "own SIGTERM handler: with its siginfo") && strings.contains(output, "still running after SIGINT") && ended.exited && ended.exit_code == 0 && ended.signal == 0, ended)
+	if wait_err != nil {
+		_ = os.process_kill(own)
+		_, _ = os.process_wait(own)
 	}
 }
 

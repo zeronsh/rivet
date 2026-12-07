@@ -6,10 +6,11 @@ import "core:sys/posix"
 import "core:thread"
 
 /*
-How serve hears SIGTERM and SIGINT. While any envoy serves, a handler of its own is installed for both, and the handlers
-there before are put back as the last one returns. The first signal has every envoy serving drain; a second one while
-they still serve ends the process at once, as the signal would without serve (its default action), for whoever will not
-wait for the drain.
+How serve hears SIGTERM and SIGINT. While any envoy serves, a handler of its own is installed for both (sigaction), and
+the actions there before are put back as the last one returns, as they were: flags, mask, a three-argument handler
+(SA_SIGINFO). A signal ignored as the first began to serve (nohup, a job started in the background) stays ignored. The
+first signal has every envoy serving drain; a second one while they still serve ends the process at once, as the signal
+would without serve (its default action), for whoever will not wait for the drain.
 
 A handler may run at any moment, on any thread, serve returned or not: so it touches nothing an envoy owns, only a count
 and a pipe made once and never closed. A thread of its own, for the life of the process, waits on the pipe and has the
@@ -18,12 +19,16 @@ envoys serving drain, under a lock each envoy is taken off under before it is fr
 
 @(private = "file")
 Signal_Watch :: struct {
-	mutex:    sync.Mutex,
-	envoys:   [dynamic]^Envoy, // serving
-	pipe:     [2]posix.FD, // written to by the handler; never closed
-	watcher:  ^thread.Thread, // waits on the pipe, from the first serve on
-	previous: [2]proc "c" (_: posix.Signal), // SIGTERM's and SIGINT's handlers before serve's
+	mutex:     sync.Mutex,
+	envoys:    [dynamic]^Envoy, // serving
+	pipe:      [2]posix.FD, // written to by the handler; never closed
+	watcher:   ^thread.Thread, // waits on the pipe, from the first serve on
+	previous:  [2]posix.sigaction_t, // SIGTERM's and SIGINT's actions before serve's
+	installed: [2]bool, // serve's handler is SIGTERM's, SIGINT's
 }
+
+@(private = "file")
+WATCHED := [2]posix.Signal{.SIGTERM, .SIGINT}
 
 @(private = "file")
 signal_watch: Signal_Watch
@@ -82,8 +87,21 @@ signals_watch :: proc(envoy: ^Envoy) -> bool {
 	envoy.signal_base = sync.atomic_load(&signals_seen)
 	if len(w.envoys) == 0 {
 		sync.atomic_store(&signals_base, envoy.signal_base)
-		w.previous[0] = posix.signal(.SIGTERM, on_terminate)
-		w.previous[1] = posix.signal(.SIGINT, on_terminate)
+		ours := posix.sigaction_t{sa_handler = on_terminate, sa_flags = {.RESTART}}
+		posix.sigemptyset(&ours.sa_mask)
+		for signal in WATCHED {
+			posix.sigaddset(&ours.sa_mask, signal) // one at a time: a second is judged once the first was
+		}
+		for signal, index in WATCHED {
+			w.installed[index] = false
+			if posix.sigaction(signal, nil, &w.previous[index]) != .OK {
+				continue
+			}
+			if transmute(rawptr)w.previous[index].sa_handler == posix.SIG_IGN {
+				continue // ignored, as whoever started the process meant it to be
+			}
+			w.installed[index] = posix.sigaction(signal, &ours, &w.previous[index]) == .OK
+		}
 	}
 	append(&w.envoys, envoy)
 	sync.atomic_add(&serving, 1)
@@ -107,8 +125,12 @@ signals_unwatch :: proc(envoy: ^Envoy) {
 		}
 	}
 	if removed && len(w.envoys) == 0 {
-		posix.signal(.SIGTERM, w.previous[0])
-		posix.signal(.SIGINT, w.previous[1])
+		for signal, index in WATCHED {
+			if w.installed[index] {
+				posix.sigaction(signal, &w.previous[index], nil)
+				w.installed[index] = false
+			}
+		}
 	}
 }
 
