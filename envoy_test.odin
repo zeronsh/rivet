@@ -555,9 +555,18 @@ served_drain :: proc(s: ^Served, within_ms: i64) -> (returned_at: i64) {
 	return sync.atomic_load(&s.returned_at)
 }
 
-// Joins the envoy's thread: once serve has returned (served_drain).
+// Has the envoy drain, if the test has not, and joins its thread once serve has returned: a serve that has not within
+// `within_ms` fails the test, rather than hang the run (its thread is left, as it cannot be stopped).
 @(private = "file")
-served_join :: proc(s: ^Served) {
+served_join :: proc(t: ^testing.T, s: ^Served, within_ms: i64 = 15_000) {
+	sync.atomic_store(&s.drain, true)
+	until := now_ms() + within_ms
+	for !thread.is_done(s.thread) && now_ms() < until {
+		time.sleep(5 * time.Millisecond)
+	}
+	if !thread.is_done(s.thread) {
+		testing.fail_now(t, "serve has not returned")
+	}
 	thread.destroy(s.thread)
 	if s.log != nil {
 		delete(s.log.text)
@@ -636,7 +645,7 @@ drain_keeps_its_pacing_across_a_reconnect :: proc(t: ^testing.T) {
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -676,7 +685,7 @@ drain_at_its_deadline_ends_the_actors_tasks_before_serve_returns :: proc(t: ^tes
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -698,7 +707,7 @@ drain_ends_by_its_deadline_while_an_attempt_to_connect_hangs :: proc(t: ^testing
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -721,6 +730,7 @@ silent_run_ended_at: i64
 // stayed open before.
 @(test)
 silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) {
+	sync.atomic_store(&silent_run_ended_at, 0)
 	f := fake_start(t, {envoy_lost_threshold = 1_500, actor_stop_threshold = 1_000})
 	defer fake_destroy(f)
 	registry: Registry
@@ -731,7 +741,7 @@ silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) 
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -741,7 +751,12 @@ silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) 
 
 	closed := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.closed_at }, 4_000)
 	testing.expectf(t, closed != 0 && closed - last_ping >= 1_500 && closed - last_ping <= 1_500 + 500, "the envoy leaves the silent connection at the lost threshold, 1500 ms after the last ping: %d ms", closed - last_ping if closed != 0 else -1)
-	ended := sync.atomic_load(&silent_run_ended_at)
+	ended: i64
+	for until := last_ping + 1_500 + 500; ended == 0 && now_ms() <= until; {
+		ended = sync.atomic_load(&silent_run_ended_at)
+		time.sleep(5 * time.Millisecond)
+	}
+	ended = sync.atomic_load(&silent_run_ended_at)
 	testing.expectf(t, ended != 0 && ended - last_ping <= 1_500 + 500, "the actor is stopped then: %d ms", ended - last_ping if ended != 0 else -1)
 	again := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.connected_at if len(f.keys) >= 2 else 0 }, 4_000)
 	testing.expect(t, again != 0, "the envoy connects again")
@@ -770,7 +785,7 @@ lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -803,7 +818,7 @@ drain_without_engine_counts_the_actors_stopping_too :: proc(t: ^testing.T) {
 	captured: Captured_Log
 	s := Served{registry = &registry, config = test_config(f), log = &captured}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
@@ -859,7 +874,7 @@ orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = config}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	fourth := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.connected_at if len(f.keys) > ORPHAN_LOST_CONNECTIONS else 0 }, 20_000)
 	testing.expect(t, fourth != 0, "the envoy connects again after the connections the report ended")
@@ -963,7 +978,7 @@ lost_actor_runs_no_socket_hooks :: proc(t: ^testing.T) {
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	opened := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.socket_open_at if f.alarm_acked_at != 0 else 0 }, 10_000)
 	testing.expect(t, opened != 0, "the actor runs, and takes a raw websocket")
@@ -1004,7 +1019,7 @@ write_to_a_stalled_peer_waits_no_longer_than_the_lost_threshold :: proc(t: ^test
 	captured: Captured_Log
 	s := Served{registry = &registry, config = test_config(f), log = &captured, quiet = true}
 	served_start(&s)
-	defer served_join(&s)
+	defer served_join(t, &s)
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
