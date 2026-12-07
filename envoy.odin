@@ -74,6 +74,10 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 // with .Timed_Out, and leaves (leaks) the envoy and the actors, and their lock on the state file, rather than free them
 // under it. The registry must then outlive it. Called on a task, the caller's runtime still waits for such a handler
 // before async.run returns; and a handler that blocks the very thread serve's task is on holds serve too.
+//
+// Nothing else of the caller's is used once serve has returned: serve keeps a copy of the config, and the session and the
+// actors run in a context of serve's own (serve_context): the heap's allocator, the system's random generator, and a
+// logger that passes on to the caller's until serve returns, and writes to stderr after, for what serve leaves running.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !async.in_task() {
 		return serve_on_thread(registry, config)
@@ -92,6 +96,7 @@ ACTOR_TASKS_GRACE_MS :: 1_000
 Serve_Run :: struct {
 	registry:   ^Registry,
 	config:     Config,
+	log:        Serve_Log,
 	result:     Error,
 	ended:      sync.Sema, // posted as async.run has returned
 	give_up_at: i64, // mono_ms, atomic: once the session has ended, when the runtime is no longer waited for
@@ -107,6 +112,7 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 	heap := runtime.heap_allocator()
 	run := new(Serve_Run, heap)
 	run.registry, run.config, run.refs = registry, config, 2
+	run.log.next = context.logger
 	release :: proc(run: ^Serve_Run) {
 		if sync.atomic_sub(&run.refs, 1) == 1 {
 			free(run, runtime.heap_allocator())
@@ -114,9 +120,8 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 	}
 	runner: ^thread.Thread
 	{
-		// The thread runs in the caller's context, but is the heap's: it may be left behind.
-		caller := context
-		context.allocator = heap
+		// The thread is serve's, as is its context: it may be left behind.
+		context = serve_context(&run.log)
 		runner = thread.create_and_start_with_poly_data(run, proc(run: ^Serve_Run) {
 			result, err := async.run(proc(run: ^Serve_Run) -> Error {
 				return serve_in_task(run.registry, run.config, run)
@@ -124,7 +129,7 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 			run.result = result if err == nil else Transport_Error.Failed
 			sync.sema_post(&run.ended)
 			release(run)
-		}, caller)
+		}, context)
 	}
 	if runner == nil {
 		release(run)
@@ -140,6 +145,7 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 		}
 		if at := sync.atomic_load(&run.give_up_at); at != 0 && mono_ms() >= at {
 			log.errorf("rivet: serve returns with the actors' tasks still running, left behind: a handler blocks its thread")
+			serve_log_detach(&run.log)
 			release(run) // the thread, and what it holds, are left
 			return .Timed_Out
 		}
@@ -149,14 +155,32 @@ serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 @(private)
 serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> Error {
 	heap := runtime.heap_allocator()
-	envoy := new(Envoy, heap)
 	// Left, with everything it holds, if an actor's task is still running as serve returns (end_actors).
 	left := false
+	serve_log: ^Serve_Log
+	if run != nil {
+		serve_log = &run.log // its thread's context is serve's already, and serve_on_thread lets the caller's logger go
+	} else {
+		serve_log = new(Serve_Log, heap)
+		serve_log.next = context.logger
+		context = serve_context(serve_log)
+	}
+	defer if run == nil {
+		if left {
+			serve_log_detach(serve_log) // and left, as what serve leaves running logs through it
+		} else {
+			free(serve_log, heap)
+		}
+	}
+	envoy := new(Envoy, heap)
 	defer if !left {
 		free(envoy, heap)
 	}
 	envoy.registry = registry
-	envoy.config = config
+	envoy.config = config_clone(config, heap)
+	defer if !left {
+		config_destroy(&envoy.config, heap)
+	}
 	envoy.run = run
 	opened := state_open(envoy)
 	defer if !left {
@@ -231,6 +255,73 @@ serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> E
 		return .Timed_Out
 	}
 	return envoy.result
+}
+
+// The context the session and the actors run in: nothing of the caller's, which may free what it has once serve returns,
+// while serve leaves a handler running (one that blocks its thread). The temporary allocator is each thread's and each
+// task's own still.
+@(private)
+serve_context :: proc(log: ^Serve_Log) -> runtime.Context {
+	c := context
+	c.allocator = runtime.heap_allocator()
+	c.random_generator = crypto.random_generator()
+	c.logger = {procedure = serve_log_proc, data = log, lowest_level = log.next.lowest_level, options = log.next.options}
+	return c
+}
+
+// The logger serve's context has: the caller's until serve returns, and stderr after.
+@(private)
+Serve_Log :: struct {
+	mutex:    sync.RW_Mutex,
+	next:     runtime.Logger, // the caller's
+	detached: bool, // serve has returned: next is not touched any more
+}
+
+@(private)
+serve_log_proc :: proc(data: rawptr, level: runtime.Logger_Level, text: string, options: runtime.Logger_Options, location := #caller_location) {
+	l := (^Serve_Log)(data)
+	sync.rw_mutex_shared_lock(&l.mutex)
+	defer sync.rw_mutex_shared_unlock(&l.mutex)
+	if !l.detached {
+		if l.next.procedure != nil {
+			l.next.procedure(l.next.data, level, text, options, location)
+		}
+		return
+	}
+	fmt.eprintf("[%v] %s\n", level, text)
+}
+
+// Lets the caller's logger go, once what logs through it now has: before serve returns, leaving tasks running.
+@(private)
+serve_log_detach :: proc(l: ^Serve_Log) {
+	sync.rw_mutex_lock(&l.mutex)
+	l.detached = true
+	sync.rw_mutex_unlock(&l.mutex)
+}
+
+// A copy of the config whose strings are the envoy's: those the caller gave may be freed once serve returns (while serve
+// leaves a handler running, which reads the namespace and endpoint still).
+@(private)
+config_clone :: proc(config: Config, allocator: runtime.Allocator) -> Config {
+	c := config
+	c.endpoint = strings.clone(config.endpoint, allocator)
+	c.token = strings.clone(config.token, allocator)
+	c.namespace = strings.clone(config.namespace, allocator)
+	c.pool = strings.clone(config.pool, allocator)
+	c.region = strings.clone(config.region, allocator)
+	c.state_path = strings.clone(config.state_path, allocator)
+	return c
+}
+
+@(private)
+config_destroy :: proc(config: ^Config, allocator: runtime.Allocator) {
+	delete(config.endpoint, allocator)
+	delete(config.token, allocator)
+	delete(config.namespace, allocator)
+	delete(config.pool, allocator)
+	delete(config.region, allocator)
+	delete(config.state_path, allocator)
+	config^ = {}
 }
 
 // Once the session has ended, stops whatever of the actors still runs, and waits for it to end, before the envoy is

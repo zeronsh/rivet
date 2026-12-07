@@ -6,6 +6,7 @@ import "core:crypto"
 import "core:crypto/legacy/sha1"
 import "core:encoding/base64"
 import "core:fmt"
+import "core:log"
 import "core:net"
 import "core:os"
 import "core:strings"
@@ -895,10 +896,14 @@ orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
 
 @(private = "file")
 blocked_run_ended: i64
+@(private = "file")
+blocked_run_config_intact: bool
 
 // A handler that blocks its thread as its actor is aborted (here for 4 s), and goes on past the end of serve: serve,
 // called off a task, aborts the actors as it ends, waits ACTOR_TASKS_GRACE_MS for their tasks, and then returns without
-// that one, with .Timed_Out, rather than wait for it for as long as it blocks (for ever, it may be).
+// that one, with .Timed_Out, rather than wait for it for as long as it blocks (for ever, it may be). What the handler
+// still uses is serve's, not the caller's, who may let go of what it has once serve returns: the config serve was given
+// (the test overwrites its strings), and the logger (it no longer gets what the handler logs).
 @(test)
 serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
@@ -907,6 +912,9 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 	test_registry(&registry, {run = proc(task: ^Task) {
 		async.sleep(60 * time.Second) // until the actor is aborted
 		time.sleep(4 * time.Second) // and then blocks its thread
+		config := task.ctx.instance.envoy.config
+		sync.atomic_store(&blocked_run_config_intact, config.namespace == "default" && strings.has_prefix(config.endpoint, "http://127.0.0.1:"))
+		log.info("rivet test: the handler serve left logs once serve has returned")
 		sync.atomic_store(&blocked_run_ended, mono_ms())
 	}}, {})
 	defer test_registry_destroy(&registry)
@@ -920,11 +928,22 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 		returned_at: i64,
 	}
 	off := Off_Task{registry = &registry, config = test_config(f)}
+	// The caller's strings, which it overwrites once serve has returned.
+	off.config.endpoint = strings.clone(off.config.endpoint)
+	defer delete(off.config.endpoint)
+	off.config.namespace = strings.clone(off.config.namespace)
+	defer delete(off.config.namespace)
 	runner: ^thread.Thread
 	{
 		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
 		runner = thread.create_and_start_with_poly_data(&off, proc(off: ^Off_Task) {
 			off.result = serve(off.registry, off.config) // off a task
+			for &b in transmute([]byte)off.config.endpoint {
+				b = 'X'
+			}
+			for &b in transmute([]byte)off.config.namespace {
+				b = 'X'
+			}
 			sync.atomic_store(&off.returned_at, mono_ms())
 		}, context)
 	}
@@ -951,6 +970,8 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 		ended = sync.atomic_load(&blocked_run_ended) != 0
 		time.sleep(10 * time.Millisecond)
 	}
+	testing.expect(t, ended && sync.atomic_load(&blocked_run_config_intact), "the handler left reads serve's copy of the config, not the caller's strings")
+	testing.expect(t, ended && !captured_has(&captured, "the handler serve left logs"), "and logs no longer through the caller's logger")
 	time.sleep(500 * time.Millisecond) // and for its runtime to wind down
 	thread.destroy(runner)
 }
