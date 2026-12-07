@@ -278,8 +278,13 @@ state_lock :: proc(state: ^Envoy_State) -> bool {
 			return false
 		}
 		if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+			errno := posix.errno()
 			sync.mutex_unlock(&held_locks_mutex)
-			log.errorf("rivet: another process holds the envoy state file %s: %s", state.path, posix.strerror(posix.errno()))
+			if errno == .EWOULDBLOCK || errno == .EAGAIN {
+				log.errorf("rivet: another process holds the envoy state file %s", state.path)
+			} else {
+				log.errorf("rivet: cannot lock the envoy state file's lock %s: %s", lock_path, posix.strerror(errno))
+			}
 			posix.close(fd)
 			return false
 		}
