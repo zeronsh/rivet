@@ -868,7 +868,9 @@ contact_deadline :: proc(envoy: ^Envoy) -> i64 {
 	if envoy.last_contact_ms == 0 {
 		return 0
 	}
-	return envoy.last_contact_ms + max(envoy.metadata.envoy_lost_threshold, 1)
+	// A millisecond more: the contact's time is rounded down to its millisecond, and the deadline is not to come before the
+	// whole threshold has passed since it.
+	return envoy.last_contact_ms + max(envoy.metadata.envoy_lost_threshold, 1) + 1
 }
 
 @(private)

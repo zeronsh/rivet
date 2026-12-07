@@ -53,7 +53,7 @@ Fake_Engine :: struct {
 	mode:            Fake_Mode,
 	quit:            bool,
 	held:            [dynamic]net.TCP_Socket,
-	// What it saw, by now_ms: 0 if not.
+	// What it saw, by mono_ms (the clock the envoy keeps its deadlines by): 0 if not.
 	keys:            [dynamic]string, // each connection's envoy key, in order
 	connected_at:    i64, // the last connection's Init
 	running_at:      i64,
@@ -130,9 +130,9 @@ fake_seen :: proc(f: ^Fake_Engine, look: proc(f: ^Fake_Engine) -> i64) -> i64 {
 // Waits for what the fake saw to be set, for as long as `within_ms`: what it is, 0 if it was not.
 @(private = "file")
 fake_wait :: proc(f: ^Fake_Engine, look: proc(f: ^Fake_Engine) -> i64, within_ms: i64) -> i64 {
-	until := now_ms() + within_ms
+	until := mono_ms() + within_ms
 	for {
-		if seen := fake_seen(f, look); seen != 0 || now_ms() >= until {
+		if seen := fake_seen(f, look); seen != 0 || mono_ms() >= until {
 			return seen
 		}
 		time.sleep(5 * time.Millisecond)
@@ -236,7 +236,7 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 	f.stopping_at = 0
 	sync.mutex_unlock(&f.mutex)
 
-	next_ping := now_ms()
+	next_ping := mono_ms()
 	next_command: i64 = 1
 	for {
 		sync.mutex_lock(&f.mutex)
@@ -257,16 +257,18 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 			net.send_tcp(peer, frame[:])
 			return
 		}
-		if mode == .Normal && now_ms() >= next_ping {
-			fake_send(peer, protocol.To_Envoy_Ping{ts = now_ms()})
+		if mode == .Normal && mono_ms() >= next_ping {
+			// Taken before the ping is sent: the envoy hears it no sooner, and what is measured from it is no shorter
+			// than what the envoy counts from it.
 			sync.mutex_lock(&f.mutex)
-			f.last_ping_at = now_ms()
+			f.last_ping_at = mono_ms()
 			sync.mutex_unlock(&f.mutex)
-			next_ping = now_ms() + f.ping_ms
+			fake_send(peer, protocol.To_Envoy_Ping{ts = now_ms()})
+			next_ping = mono_ms() + f.ping_ms
 		}
 		if !receive(peer, &buffer, 10) {
 			sync.mutex_lock(&f.mutex)
-			f.closed_at = now_ms()
+			f.closed_at = mono_ms()
 			sync.mutex_unlock(&f.mutex)
 			return
 		}
@@ -278,7 +280,7 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 			defer remove_range(&buffer, 0, size)
 			if opcode == 0x8 {
 				sync.mutex_lock(&f.mutex)
-				f.closed_at = now_ms()
+				f.closed_at = mono_ms()
 				sync.mutex_unlock(&f.mutex)
 				return
 			}
@@ -299,7 +301,7 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 // Handles a message from the envoy: true if the fake ends the connection over it.
 @(private = "file")
 fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_Rivet, started: ^bool, next_command: ^i64) -> (end: bool) {
-	now := now_ms()
+	now := mono_ms()
 	#partial switch value in message {
 	case protocol.To_Rivet_Metadata:
 		fake_send(peer, protocol.To_Envoy_Init{metadata = f.metadata})
@@ -535,7 +537,7 @@ served_start :: proc(s: ^Served) {
 			}
 			async.cancel(task)
 			s.result, _ = async.await(task)
-			sync.atomic_store(&s.returned_at, now_ms())
+			sync.atomic_store(&s.returned_at, mono_ms())
 		}, s)
 		async.thread_end()
 	}, context)
@@ -545,8 +547,8 @@ served_start :: proc(s: ^Served) {
 @(private = "file")
 served_drain :: proc(s: ^Served, within_ms: i64) -> (returned_at: i64) {
 	sync.atomic_store(&s.drain, true)
-	until := now_ms() + within_ms
-	for now_ms() < until {
+	until := mono_ms() + within_ms
+	for mono_ms() < until {
 		if at := sync.atomic_load(&s.returned_at); at != 0 {
 			return at
 		}
@@ -560,8 +562,8 @@ served_drain :: proc(s: ^Served, within_ms: i64) -> (returned_at: i64) {
 @(private = "file")
 served_join :: proc(t: ^testing.T, s: ^Served, within_ms: i64 = 15_000) {
 	sync.atomic_store(&s.drain, true)
-	until := now_ms() + within_ms
-	for !thread.is_done(s.thread) && now_ms() < until {
+	until := mono_ms() + within_ms
+	for !thread.is_done(s.thread) && mono_ms() < until {
 		time.sleep(5 * time.Millisecond)
 	}
 	if !thread.is_done(s.thread) {
@@ -652,7 +654,7 @@ drain_keeps_its_pacing_across_a_reconnect :: proc(t: ^testing.T) {
 
 	fake_set_mode(f, .Refuse) // the engine is out of reach
 	time.sleep(100 * time.Millisecond)
-	drain_at := now_ms()
+	drain_at := mono_ms()
 	sync.atomic_store(&s.drain, true)
 	time.sleep(300 * time.Millisecond)
 	fake_set_mode(f, .Normal) // and back
@@ -689,7 +691,7 @@ drain_at_its_deadline_ends_the_actors_tasks_before_serve_returns :: proc(t: ^tes
 
 	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
-	drain_at := now_ms()
+	drain_at := mono_ms()
 	returned := served_drain(&s, 5_000)
 	testing.expectf(t, returned != 0 && returned - drain_at <= 1_000 + 500, "the drain ends by its deadline, 1000 ms: %d ms", returned - drain_at if returned != 0 else -1)
 	testing.expect(t, sync.atomic_load(&long_run_ended), "the actor's run handler ended before serve returned")
@@ -715,7 +717,7 @@ drain_ends_by_its_deadline_while_an_attempt_to_connect_hangs :: proc(t: ^testing
 	held := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return i64(len(f.held)) }, 5_000)
 	testing.expect(t, held != 0, "the envoy's next attempt to connect is held")
 
-	drain_at := now_ms()
+	drain_at := mono_ms()
 	returned := served_drain(&s, 10_000)
 	testing.expectf(t, returned != 0 && returned - drain_at <= 1_500 + 500, "the drain ends by its deadline, 1500 ms: %d ms", returned - drain_at if returned != 0 else -1)
 	testing.expectf(t, s.result == nil, "serve returns no error: %v", s.result)
@@ -736,7 +738,7 @@ silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) 
 	registry: Registry
 	test_registry(&registry, {run = proc(task: ^Task) {
 		async.sleep(60 * time.Second) // until the actor is aborted
-		sync.atomic_store(&silent_run_ended_at, now_ms())
+		sync.atomic_store(&silent_run_ended_at, mono_ms())
 	}}, {})
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
@@ -752,7 +754,7 @@ silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) 
 	closed := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.closed_at }, 4_000)
 	testing.expectf(t, closed != 0 && closed - last_ping >= 1_500 && closed - last_ping <= 1_500 + 500, "the envoy leaves the silent connection at the lost threshold, 1500 ms after the last ping: %d ms", closed - last_ping if closed != 0 else -1)
 	ended: i64
-	for until := last_ping + 1_500 + 500; ended == 0 && now_ms() <= until; {
+	for until := last_ping + 1_500 + 500; ended == 0 && mono_ms() <= until; {
 		ended = sync.atomic_load(&silent_run_ended_at)
 		time.sleep(5 * time.Millisecond)
 	}
@@ -780,7 +782,7 @@ lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
 	registry: Registry
 	test_registry(&registry, {run = proc(task: ^Task) {
 		async.sleep(60 * time.Second) // until the actor is aborted
-		sync.atomic_store(&hanging_run_ended_at, now_ms())
+		sync.atomic_store(&hanging_run_ended_at, mono_ms())
 	}}, {})
 	defer test_registry_destroy(&registry)
 	s := Served{registry = &registry, config = test_config(f)}
@@ -794,13 +796,13 @@ lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
 	held := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return i64(len(f.held)) }, 3_000)
 	testing.expect(t, held != 0, "the envoy's next attempt to connect is held")
 
-	for now_ms() - last_ping < 1_500 + 500 && sync.atomic_load(&hanging_run_ended_at) == 0 {
+	for mono_ms() - last_ping < 1_500 + 500 && sync.atomic_load(&hanging_run_ended_at) == 0 {
 		time.sleep(5 * time.Millisecond)
 	}
 	ended := sync.atomic_load(&hanging_run_ended_at)
 	testing.expectf(t, ended != 0 && ended - last_ping >= 1_500 && ended - last_ping <= 1_500 + 500, "the actor is stopped at the lost threshold, 1500 ms after the last ping: %d ms", ended - last_ping if ended != 0 else -1)
 
-	drain_at := now_ms()
+	drain_at := mono_ms()
 	returned := served_drain(&s, 3_000)
 	testing.expectf(t, returned != 0 && returned - drain_at <= 500, "with nothing left to stop, the drain ends at once: %d ms", returned - drain_at if returned != 0 else -1)
 }
@@ -905,7 +907,7 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 	test_registry(&registry, {run = proc(task: ^Task) {
 		async.sleep(60 * time.Second) // until the actor is aborted
 		time.sleep(4 * time.Second) // and then blocks its thread
-		sync.atomic_store(&blocked_run_ended, now_ms())
+		sync.atomic_store(&blocked_run_ended, mono_ms())
 	}}, {})
 	defer test_registry_destroy(&registry)
 	// What serve says goes here only: that it leaves a task behind is said as an error, which would fail the test.
@@ -923,17 +925,17 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 		context.logger = {procedure = captured_log_proc, data = &captured, lowest_level = .Debug}
 		runner = thread.create_and_start_with_poly_data(&off, proc(off: ^Off_Task) {
 			off.result = serve(off.registry, off.config) // off a task
-			sync.atomic_store(&off.returned_at, now_ms())
+			sync.atomic_store(&off.returned_at, mono_ms())
 		}, context)
 	}
 
 	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	time.sleep(300 * time.Millisecond) // into the handler, and past the start's schedule pass
-	closed := now_ms()
+	closed := mono_ms()
 	fake_set_mode(f, .Close) // the engine ends the envoy, and serve with it
 	until := closed + 3_500
-	for sync.atomic_load(&off.returned_at) == 0 && now_ms() < until {
+	for sync.atomic_load(&off.returned_at) == 0 && mono_ms() < until {
 		time.sleep(5 * time.Millisecond)
 	}
 	returned := sync.atomic_load(&off.returned_at)
@@ -945,7 +947,7 @@ serve_returns_without_a_handler_that_blocks_its_thread :: proc(t: ^testing.T) {
 
 	// The handler ends after the test's asserts; the registry it uses is the test's, so the test waits for it.
 	ended := false
-	for start := now_ms(); !ended && now_ms() - start < 10_000; {
+	for start := mono_ms(); !ended && mono_ms() - start < 10_000; {
 		ended = sync.atomic_load(&blocked_run_ended) != 0
 		time.sleep(10 * time.Millisecond)
 	}
@@ -1027,9 +1029,9 @@ write_to_a_stalled_peer_waits_no_longer_than_the_lost_threshold :: proc(t: ^test
 	last_ping := fake_seen(f, proc(f: ^Fake_Engine) -> i64 { return f.last_ping_at })
 	sync.atomic_store(&stalled_send, true)
 	lost_at: i64
-	for until := now_ms() + 6_000; lost_at == 0 && now_ms() < until; {
+	for until := mono_ms() + 6_000; lost_at == 0 && mono_ms() < until; {
 		if captured_has(&captured, "the engine holds this envoy lost") {
-			lost_at = now_ms()
+			lost_at = mono_ms()
 		}
 		time.sleep(5 * time.Millisecond)
 	}
