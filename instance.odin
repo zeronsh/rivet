@@ -79,6 +79,13 @@ run_job :: proc(instance: ^Instance, job: Job) {
 	case Closure_Job:
 		run_closure(instance, value)
 	}
+	// Connections the job closed itself (socket_close, disconnect: from a timer, a post, a scheduled action) are let go
+	// of now, as those a close from the other end are, whatever kind of job it was: the gateway's close for one never
+	// reaches the actor, so until it is let go of it is counted, and the actor never sleeps.
+	if accepting(instance) && instance.vars != nil {
+		ctx := instance.ctx
+		sweep_conns(instance, &ctx)
+	}
 }
 
 @(private)

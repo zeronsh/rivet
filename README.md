@@ -107,7 +107,7 @@ $ opm build e2e -out:sdk-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOK
 $ opm build workflow/e2e -out:wf-probe && RIVET_ENDPOINT=http://127.0.0.1:6420 RIVET_TOKEN=dev ./wf-probe
 ```
 
-The probes host their own actors and check them live against the engine: 46 checks for the SDK, ending with a SIGTERM drain, and a workflow run through a long sleep, an alarm and a replay. `scripts/wake-failures.sh` then reads the engine's metrics and fails on any actor wake failure, which is how a missing alarm ack shows up (start the engine with `RIVET_ALARM_ACK_TIMEOUT_MS=5000` so it shows up quickly). `RIVET_PROBE_SCENARIO=slow-migrate ./sdk-probe` instead holds an actor in onMigrate until the engine gives up on its start, against an engine started with short thresholds:
+The probes host their own actors and check them live against the engine: 50 checks for the SDK, ending with a SIGTERM drain, and a workflow run through a long sleep, an alarm and a replay. `scripts/wake-failures.sh` then reads the engine's metrics and fails on any actor wake failure, which is how a missing alarm ack shows up (start the engine with `RIVET_ALARM_ACK_TIMEOUT_MS=5000` so it shows up quickly). `RIVET_PROBE_SCENARIO=slow-migrate ./sdk-probe` instead holds an actor in onMigrate until the engine gives up on its start, against an engine started with short thresholds:
 
 ```
 $ RIVET_ENGINE_ENV="RIVET__PEGBOARD__ACTOR_START_THRESHOLD=5000 RIVET__PEGBOARD__ACTOR_STOP_THRESHOLD=5000 RIVET__PEGBOARD__NODE_LOST_THRESHOLD=10000 RIVET__PEGBOARD__ACTOR_LOST_THRESHOLD=10000" scripts/engine.sh

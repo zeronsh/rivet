@@ -114,6 +114,7 @@ start_timer :: rivet.Action(Probe, i64, bool){name = "startTimer"}
 whoami :: rivet.Action(Probe, rivet.None, string){name = "whoami"}
 self_destroy :: rivet.Action(Probe, rivet.None, bool){name = "selfDestroy"}
 ping :: rivet.Action(Probe, i64, i64){name = "ping"}
+close_sockets :: rivet.Action(Probe, rivet.None, i64){name = "closeSockets"}
 
 pinged :: rivet.Event(Probe, Ping){name = "pinged"}
 secret :: rivet.Event(Probe, Ping){name = "secret"}
@@ -195,6 +196,15 @@ register :: proc(registry: ^rivet.Registry) {
 	rivet.guard(definition, secret, proc(ctx: ^rivet.Context, vars: ^Vars, conn: ^rivet.Conn) -> bool {
 		params, err := rivet.conn_params(conn, Probe_Params)
 		return err == nil && params.token == "vip"
+	})
+	rivet.implement(definition, close_sockets, proc(ctx: ^rivet.Context, vars: ^Vars, args: rivet.None) -> (closed: i64, err: rivet.Error) {
+		for peer in rivet.conns(ctx, context.temp_allocator) {
+			if peer.kind == .Raw {
+				rivet.socket_close(peer, 1000, "closed by a scheduled action")
+				closed += 1
+			}
+		}
+		return closed, nil
 	})
 	rivet.implement(definition, self_destroy, proc(ctx: ^rivet.Context, vars: ^Vars, args: rivet.None) -> (bool, rivet.Error) {
 		rivet.destroy_actor(ctx)
@@ -428,6 +438,14 @@ on_request :: proc(ctx: ^rivet.Context, vars: ^Vars, request: ^http.Request, res
 
 on_websocket :: proc(ctx: ^rivet.Context, vars: ^Vars, conn: ^rivet.Conn) -> rivet.Error {
 	rivet.socket_send_text(conn, fmt.tprintf("welcome %s", conn.request.path))
+	// The actor closes these itself, after a moment: from a timer, or from a scheduled action.
+	if strings.has_suffix(conn.request.path, "/close-by-timer") {
+		rivet.after(ctx, 300 * time.Millisecond, proc(ctx: ^rivet.Context, vars: ^Vars, conn: ^rivet.Conn) {
+			rivet.socket_close(conn, 1000, "closed by a timer")
+		}, conn)
+	} else if strings.has_suffix(conn.request.path, "/close-by-schedule") {
+		_ = rivet.schedule_after(ctx, close_sockets, 300 * time.Millisecond, rivet.None{}) or_return
+	}
 	return nil
 }
 
@@ -670,6 +688,32 @@ main :: proc() {
 	}
 
 	conn_checks(handle)
+
+	// An actor that closed its last raw WebSocket itself is idle again, and sleeps.
+	closers := [2]string{"close-by-timer", "close-by-schedule"}
+	closer_handles: [2]rivet.Handle(Probe, Probe_Input, Probe_Params)
+	for path, index in closers {
+		closer_handles[index] = rivet.get_or_create(client, probe, fmt.tprintf("%s-%s", key, path))
+		socket, open_err := rivet.connect_websocket(closer_handles[index], fmt.tprintf("/%s", path))
+		if open_err != nil {
+			check(fmt.tprintf("raw websocket opens (%s)", path), false, open_err)
+			continue
+		}
+		_, _ = websocket.read(socket, 5_000)
+		// Its close frame, or the connection's end: the gateway sends the frame and ends the connection at once, and
+		// odinlibs v0.2.0's websocket.fill loses a frame that arrives with the end (it reads the end as Closed). Either
+		// way the actor closed it; a read that times out has not.
+		end, end_err := websocket.read(socket, 5_000)
+		code, reason := websocket.close_code(end)
+		closed := end_err == nil && end.opcode == .Close && code == 1000 || end_err == .Closed
+		check(fmt.tprintf("the actor closed its raw websocket (%s)", path), closed, fmt.tprint(end_err, end.opcode, code, reason))
+		websocket.close(socket)
+	}
+	time.sleep(3 * time.Second + 3 * time.Second) // the probe's sleep_timeout_ms, and as long again
+	for path, index in closers {
+		closed_stats, _ := rivet.call(closer_handles[index], stats, {})
+		check(fmt.tprintf("an actor that closed its last raw websocket itself sleeps (%s)", path), closed_stats.sleeps >= 1, closed_stats)
+	}
 
 	cron_state: Cron_Status
 	for _ in 0 ..< 40 {
