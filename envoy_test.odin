@@ -52,6 +52,7 @@ Fake_Engine :: struct {
 	keys:            [dynamic]string, // each connection's envoy key, in order
 	connected_at:    i64, // the last connection's Init
 	running_at:      i64,
+	alarm_acked_at:  i64, // the actor's alarm pass acknowledged, by an Ack_Alarm event
 	stopping_at:     i64, // the first Stopping on the last connection
 	sleep_intent_at: i64,
 	stopped_at:      i64,
@@ -102,6 +103,14 @@ fake_set_mode :: proc(f: ^Fake_Engine, mode: Fake_Mode) {
 	sync.mutex_lock(&f.mutex)
 	f.mode = mode
 	sync.mutex_unlock(&f.mutex)
+}
+
+// The actor runs, and the schedule pass its start runs is done (its alarm acknowledged): nothing of the start still
+// waits on the engine. A test that cuts the connection waits for this first, or races the pass, whose SQLite request
+// would fail with the connection, and say so as an error, which fails the test.
+@(private = "file")
+fake_settled :: proc(f: ^Fake_Engine) -> i64 {
+	return f.alarm_acked_at if f.running_at != 0 else 0
 }
 
 // Reads what the fake saw, under its lock.
@@ -310,6 +319,8 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 				case protocol.Actor_State_Stopped:
 					f.stopped_at = now
 				}
+			case protocol.Event_Actor_Ack_Alarm:
+				f.alarm_acked_at = now
 			case protocol.Event_Actor_Intent:
 				if _, sleep := inner.intent.(protocol.Actor_Intent_Sleep); sleep && f.sleep_intent_at == 0 {
 					f.sleep_intent_at = now
@@ -590,7 +601,7 @@ drain_keeps_its_pacing_across_a_reconnect :: proc(t: ^testing.T) {
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 
 	fake_set_mode(f, .Refuse) // the engine is out of reach
@@ -630,7 +641,7 @@ drain_at_its_deadline_ends_the_actors_tasks_before_serve_returns :: proc(t: ^tes
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	drain_at := now_ms()
 	returned := served_drain(&s, 5_000)
@@ -652,7 +663,7 @@ drain_ends_by_its_deadline_while_an_attempt_to_connect_hangs :: proc(t: ^testing
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	fake_set_mode(f, .Hold)
 	held := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return i64(len(f.held)) }, 5_000)
@@ -685,7 +696,7 @@ silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) 
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	time.sleep(500 * time.Millisecond) // a few pings
 	fake_set_mode(f, .Silent)
@@ -724,7 +735,7 @@ lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	fake_set_mode(f, .Hold)
 	last_ping := fake_seen(f, proc(f: ^Fake_Engine) -> i64 { return f.last_ping_at })
@@ -757,7 +768,7 @@ drain_without_engine_counts_the_actors_stopping_too :: proc(t: ^testing.T) {
 	served_start(&s)
 	defer served_join(&s)
 
-	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	running := fake_wait(f, fake_settled, 10_000)
 	testing.expect(t, running != 0, "the actor runs")
 	sync.atomic_store(&s.drain, true)
 	// Swept (after 1 s here), and stopped by the engine; its stop is not acknowledged, and then the engine is gone.
