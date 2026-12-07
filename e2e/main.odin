@@ -828,7 +828,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 			time.sleep(20 * time.Millisecond)
 		}
 	}
-	outputs := [4]string{fmt.tprintf("%s.host1", state), fmt.tprintf("%s.host2", state), fmt.tprintf("%s.host3", state), fmt.tprintf("%s.host4", state)}
+	outputs := [5]string{fmt.tprintf("%s.host1", state), fmt.tprintf("%s.host2", state), fmt.tprintf("%s.host3", state), fmt.tprintf("%s.host4", state), fmt.tprintf("%s.host5", state)}
 	clean_up :: proc(state: string, outputs: []string) {
 		_ = os.remove(state)
 		_ = os.remove(fmt.tprintf("%s.lock", state))
@@ -894,6 +894,7 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 	_, _ = os.process_wait(second)
 
 	drain_without_engine_check(client, environment, outputs[3], host, said, answered)
+	silent_connection_check(client, environment, outputs[4], host, said, answered)
 
 	if failures > 0 {
 		for output, index in outputs {
@@ -978,6 +979,61 @@ drain_without_engine_check :: proc(
 	}
 }
 
+// A process whose connection to the engine goes silent without closing (a forwarder that drops everything, and passes on
+// no close either) leaves it and stops its actors once the engine's lost threshold has passed since it last heard from
+// the engine, which holds it lost then, and gives its actors to others. It kept them running before.
+silent_connection_check :: proc(
+	client: rivet.Client,
+	environment: []string,
+	output: string,
+	host: proc(env: []string, output: string) -> (os.Process, bool),
+	said: proc(output: string, what: string, within: time.Duration) -> (time.Duration, bool),
+	answered: proc(handle: rivet.Handle(Probe, Probe_Input, Probe_Params), within: time.Duration) -> (Stats, time.Duration, bool),
+) {
+	upstream := strings.trim_suffix(strings.trim_prefix(client.endpoint, "http://"), "/")
+	forwarder, forwarding := forwarder_start(upstream)
+	check("a forwarder to the engine starts", forwarding, upstream)
+	if !forwarding {
+		return
+	}
+	defer forwarder_destroy(forwarder)
+	env := make([dynamic]string, context.temp_allocator)
+	for entry in environment {
+		if !strings.has_prefix(entry, "RIVET_ENDPOINT=") && !strings.has_prefix(entry, "RIVET_ENVOY_STATE=") {
+			append(&env, entry)
+		}
+	}
+	append(&env, "RIVET_PROBE_ROLE=host", fmt.tprintf("RIVET_ENDPOINT=http://127.0.0.1:%d", forwarder.port))
+	fifth, started := host(env[:], output)
+	check("a host process connected through the forwarder starts", started)
+	if !started {
+		return
+	}
+	defer {
+		_ = os.process_kill(fifth)
+		_, _ = os.process_wait(fifth)
+	}
+	handle := rivet.get_or_create(client, probe, fmt.tprintf("silent-connection-%d", time.to_unix_nanoseconds(time.now())))
+	_, _, reached := answered(handle, 30 * time.Second)
+	check("an actor answers from the host behind the forwarder", reached)
+
+	forwarder_silence(forwarder)
+	took, lost := said(output, "rivet: the engine holds this envoy lost", 90 * time.Second)
+	threshold_ms := 0
+	if lost {
+		text, _ := os.read_entire_file(output, context.temp_allocator)
+		_, _, rest := strings.partition(string(text), "nothing heard from it for ")
+		number, _, _ := strings.partition(rest, " ms")
+		threshold_ms, _ = strconv.parse_int(number)
+	}
+	threshold := time.Duration(threshold_ms) * time.Millisecond
+	fmt.printfln("     the host whose connection went silent stopped its actors %v after (the engine's lost threshold %d ms; it pings every 3 s)", took, threshold_ms)
+	// Silent from the forwarder's silence on, and heard from last at the ping before it: up to a ping's interval sooner.
+	check("the host whose connection goes silent stops its actors at the engine's lost threshold", lost && threshold_ms > 0 && took <= threshold + time.Second && took >= threshold - 4 * time.Second, took)
+	_, left := said(output, "on a connection still open: leaving it", 0)
+	check("having left the silent connection", left)
+}
+
 // A TCP forwarder to the engine, on a port of its own, which can be cut: every connection through it ends, and it
 // takes no more, or takes them and holds them without a word.
 Forwarder :: struct {
@@ -990,6 +1046,7 @@ Forwarder :: struct {
 	acceptor: ^thread.Thread,
 	cut:      bool,
 	hold:     bool, // cut, it takes connections and holds them
+	silent:   bool, // it forwards nothing more, a close neither, and keeps every connection open
 	held:     int, // how many it has
 }
 
@@ -1031,21 +1088,27 @@ forwarder_start :: proc(upstream: string) -> (forwarder: ^Forwarder, ok: bool) {
 				continue
 			}
 			append(&forwarder.sockets, client, server)
-			append(&forwarder.threads, thread.create_and_start_with_poly_data2(client, server, forwarder_pump))
-			append(&forwarder.threads, thread.create_and_start_with_poly_data2(server, client, forwarder_pump))
+			append(&forwarder.threads, thread.create_and_start_with_poly_data3(client, server, forwarder, forwarder_pump))
+			append(&forwarder.threads, thread.create_and_start_with_poly_data3(server, client, forwarder, forwarder_pump))
 			sync.mutex_unlock(&forwarder.mutex)
 		}
 	})
 	return forwarder, true
 }
 
-forwarder_pump :: proc(from, to: net.TCP_Socket) {
+forwarder_pump :: proc(from, to: net.TCP_Socket, forwarder: ^Forwarder) {
 	buffer: [16 * 1024]byte
 	for {
 		n, recv_err := net.recv_tcp(from, buffer[:])
+		silent := sync.atomic_load(&forwarder.silent)
 		if recv_err != nil || n == 0 {
-			net.shutdown(to, .Send)
+			if !silent {
+				net.shutdown(to, .Send)
+			}
 			return
+		}
+		if silent {
+			continue
 		}
 		for sent := 0; sent < n; {
 			written, send_err := net.send_tcp(to, buffer[sent:n])
@@ -1055,6 +1118,11 @@ forwarder_pump :: proc(from, to: net.TCP_Socket) {
 			sent += written
 		}
 	}
+}
+
+// Forwards nothing more, in either direction, a close neither: every connection through it stays open, and silent.
+forwarder_silence :: proc(forwarder: ^Forwarder) {
+	sync.atomic_store(&forwarder.silent, true)
 }
 
 // Ends every connection through it, and takes no more; or, to `hold`, takes every one that comes and holds it open

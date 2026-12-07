@@ -22,7 +22,8 @@ import "protocol"
 @(private = "file")
 Fake_Mode :: enum {
 	Normal,
-	Silent, // the connection open stays open, but nothing more is sent on it, and what comes is read and dropped
+	Silent, // the connection open stays open, but nothing more is sent on it, and what comes is read and dropped; the
+	// next is served as Normal
 	Refuse, // the connection open is closed, and those that come are closed as they come
 	Hold, // the connection open is closed, and those that come are taken and held open without a word
 }
@@ -148,6 +149,7 @@ fake_run :: proc(f: ^Fake_Engine) {
 			append(&f.held, peer)
 			sync.mutex_unlock(&f.mutex)
 		case .Normal, .Silent:
+			fake_set_mode(f, .Normal)
 			fake_serve(f, peer, &started)
 			net.close(peer)
 		}
@@ -596,4 +598,82 @@ drain_ends_by_its_deadline_while_an_attempt_to_connect_hangs :: proc(t: ^testing
 	returned := served_drain(&s, 10_000)
 	testing.expectf(t, returned != 0 && returned - drain_at <= 1_500 + 500, "the drain ends by its deadline, 1500 ms: %d ms", returned - drain_at if returned != 0 else -1)
 	testing.expectf(t, s.result == nil, "serve returns no error: %v", s.result)
+}
+
+@(private = "file")
+silent_run_ended_at: i64
+
+// A connection that goes silent without closing (the engine no longer pings, nor answers) is left once the engine's lost
+// threshold has passed since it was last heard from, and the actors are stopped then: the engine holds the envoy lost,
+// and gives them to others. The envoy comes back under a new key. It kept them running for as long as the connection
+// stayed open before.
+@(test)
+silent_connection_loses_the_actors_at_the_lost_threshold :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 1_500, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		async.sleep(60 * time.Second) // until the actor is aborted
+		sync.atomic_store(&silent_run_ended_at, now_ms())
+	}}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	time.sleep(500 * time.Millisecond) // a few pings
+	fake_set_mode(f, .Silent)
+	last_ping := fake_seen(f, proc(f: ^Fake_Engine) -> i64 { return f.last_ping_at })
+
+	closed := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.closed_at }, 4_000)
+	testing.expectf(t, closed != 0 && closed - last_ping >= 1_500 && closed - last_ping <= 1_500 + 500, "the envoy leaves the silent connection at the lost threshold, 1500 ms after the last ping: %d ms", closed - last_ping if closed != 0 else -1)
+	ended := sync.atomic_load(&silent_run_ended_at)
+	testing.expectf(t, ended != 0 && ended - last_ping <= 1_500 + 500, "the actor is stopped then: %d ms", ended - last_ping if ended != 0 else -1)
+	again := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.connected_at if len(f.keys) >= 2 else 0 }, 4_000)
+	testing.expect(t, again != 0, "the envoy connects again")
+	sync.mutex_lock(&f.mutex)
+	testing.expect(t, len(f.keys) >= 2 && f.keys[0] != f.keys[1], "under a new key")
+	sync.mutex_unlock(&f.mutex)
+
+	returned := served_drain(&s, 3_000)
+	testing.expect(t, returned != 0, "serve returns")
+}
+
+@(private = "file")
+hanging_run_ended_at: i64
+
+// The engine holds the envoy lost its threshold after it last heard from it, whether the envoy is connected then or not:
+// its actors stop then even while an attempt to connect hangs, rather than once the attempt has ended (30 s).
+@(test)
+lost_threshold_passes_while_an_attempt_to_connect_hangs :: proc(t: ^testing.T) {
+	f := fake_start(t, {envoy_lost_threshold = 1_500, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	registry: Registry
+	test_registry(&registry, {run = proc(task: ^Task) {
+		async.sleep(60 * time.Second) // until the actor is aborted
+		sync.atomic_store(&hanging_run_ended_at, now_ms())
+	}}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = test_config(f)}
+	served_start(&s)
+	defer served_join(&s)
+
+	running := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.running_at }, 10_000)
+	testing.expect(t, running != 0, "the actor runs")
+	fake_set_mode(f, .Hold)
+	last_ping := fake_seen(f, proc(f: ^Fake_Engine) -> i64 { return f.last_ping_at })
+	held := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return i64(len(f.held)) }, 3_000)
+	testing.expect(t, held != 0, "the envoy's next attempt to connect is held")
+
+	for now_ms() - last_ping < 1_500 + 500 && sync.atomic_load(&hanging_run_ended_at) == 0 {
+		time.sleep(5 * time.Millisecond)
+	}
+	ended := sync.atomic_load(&hanging_run_ended_at)
+	testing.expectf(t, ended != 0 && ended - last_ping >= 1_500 && ended - last_ping <= 1_500 + 500, "the actor is stopped at the lost threshold, 1500 ms after the last ping: %d ms", ended - last_ping if ended != 0 else -1)
+
+	drain_at := now_ms()
+	returned := served_drain(&s, 3_000)
+	testing.expectf(t, returned != 0 && returned - drain_at <= 500, "with nothing left to stop, the drain ends at once: %d ms", returned - drain_at if returned != 0 else -1)
 }
