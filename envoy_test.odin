@@ -6,6 +6,7 @@ import "core:crypto/legacy/sha1"
 import "core:encoding/base64"
 import "core:fmt"
 import "core:net"
+import "core:os"
 import "core:strings"
 import "core:sync"
 import "core:sys/posix"
@@ -38,6 +39,10 @@ Fake_Engine :: struct {
 	ping_ms:         i64,
 	stop_on_sleep:   bool, // an actor's sleep intent is answered with a stop
 	no_ack:          bool, // events are not acknowledged
+	no_start:        bool, // no actor is started
+	refuse_id:       string, // an event naming this actor has the fake end the connection, as an engine does one it cannot read
+	reports:         int, // events naming refuse_id
+
 	thread:          ^thread.Thread,
 	mutex:           sync.Mutex,
 	mode:            Fake_Mode,
@@ -254,13 +259,16 @@ fake_serve :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, started: ^bool) {
 			if bare.unmarshal(payload, &message, context.temp_allocator) != nil {
 				continue
 			}
-			fake_handle(f, peer, message, started, &next_command)
+			if fake_handle(f, peer, message, started, &next_command) {
+				return
+			}
 		}
 	}
 }
 
+// Handles a message from the envoy: true if the fake ends the connection over it.
 @(private = "file")
-fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_Rivet, started: ^bool, next_command: ^i64) {
+fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_Rivet, started: ^bool, next_command: ^i64) -> (end: bool) {
 	now := now_ms()
 	#partial switch value in message {
 	case protocol.To_Rivet_Metadata:
@@ -268,7 +276,7 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 		sync.mutex_lock(&f.mutex)
 		f.connected_at = now
 		sync.mutex_unlock(&f.mutex)
-		if !started^ {
+		if !started^ && !f.no_start {
 			started^ = true
 			start := protocol.Command_Wrapper {
 				checkpoint = {actor_id = f.actor_id, generation = 1, index = 0},
@@ -286,6 +294,12 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 		acked := make([dynamic]protocol.Actor_Checkpoint, context.temp_allocator)
 		stop := false
 		for event in value {
+			if f.refuse_id != "" && event.checkpoint.actor_id == f.refuse_id {
+				sync.mutex_lock(&f.mutex)
+				f.reports += 1
+				sync.mutex_unlock(&f.mutex)
+				return true
+			}
 			append(&acked, event.checkpoint)
 			sync.mutex_lock(&f.mutex)
 			#partial switch inner in event.inner {
@@ -338,6 +352,7 @@ fake_handle :: proc(f: ^Fake_Engine, peer: net.TCP_Socket, message: protocol.To_
 		results := make([]protocol.Sqlite_Execute_Result, len(value.data.statements), context.temp_allocator)
 		fake_send(peer, protocol.To_Envoy_Sqlite_Execute_Batch_Response{request_id = value.request_id, data = protocol.Sqlite_Execute_Batch_Ok{results = results}})
 	}
+	return false
 }
 
 @(private = "file")
@@ -416,13 +431,21 @@ fake_frame :: proc(data: []byte) -> (opcode: u8, payload: []byte, size: int, com
 // An actor id as the engine makes one (rivet_util_id's Id::V1, as text): 19 bytes, a version (1), 16 of a UUID and a
 // label of 2, in 30 base36 digits, least significant first. Its bytes are made from `seed`. On the heap.
 @(private)
-test_actor_id :: proc(seed: u64) -> string {
+test_actor_id :: proc(seed: u64, version: u8 = 1) -> string {
 	value: [19]byte
-	value[0] = 1
+	value[0] = version
 	for i in 1 ..< 19 {
 		value[i] = u8((seed * 0x9E3779B97F4A7C15) >> (uint(i % 8) * 8)) ~ u8(i * 37)
 	}
-	digits: [30]byte
+	return strings.clone(test_id_text(value), runtime.heap_allocator())
+}
+
+// 19 bytes, least significant first, as the engine writes an id: 30 base36 digits, least significant first. In the
+// temp allocator.
+@(private)
+test_id_text :: proc(bytes: [19]byte) -> string {
+	value := bytes
+	digits := make([]byte, 30, context.temp_allocator)
 	for i in 0 ..< len(digits) {
 		rem: u32
 		#reverse for &b in value {
@@ -432,7 +455,7 @@ test_actor_id :: proc(seed: u64) -> string {
 		}
 		digits[i] = u8('0' + rem) if rem < 10 else u8('a' + rem - 10)
 	}
-	return strings.clone(string(digits[:]), runtime.heap_allocator())
+	return string(digits)
 }
 
 // An envoy served on a runtime of its own, on a thread, until the test has it drain (as its task is cancelled).
@@ -744,4 +767,61 @@ drain_without_engine_counts_the_actors_stopping_too :: proc(t: ^testing.T) {
 	returned := served_drain(&s, 5_000)
 	testing.expect(t, returned != 0, "serve returns")
 	testing.expect(t, captured_has(&captured, "the engine was out of reach for the whole drain: ending with 1 actors not stopped (0 running, 1 stopping"), "the stopping actor is counted")
+}
+
+// A report of an actor the last process hosted that the engine ends the connection over, every time (as it does one
+// naming an id it cannot read), is made on ORPHAN_LOST_CONNECTIONS connections, and then let go of, and the state file
+// no longer has it: the envoy is not kept from the engine for ever, across restarts too.
+@(test)
+orphan_report_the_engine_refuses_is_let_go_of :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	temp := os.get_env("TMPDIR", context.temp_allocator)
+	template := strings.clone_to_cstring(fmt.tprintf("%s/rivet-envoy-test-XXXXXX", temp if temp != "" else "/tmp"), context.temp_allocator)
+	made := posix.mkdtemp(([^]u8)(template))
+	testing.expect(t, made != nil, "a temporary directory")
+	dir := string(made)
+	defer os.remove_all(dir)
+	path := fmt.tprintf("%s/envoy", dir)
+
+	f := fake_start(t, {envoy_lost_threshold = 60_000, actor_stop_threshold = 1_000})
+	defer fake_destroy(f)
+	refused := test_actor_id(9)
+	defer delete(refused, heap)
+	f.no_start, f.refuse_id = true, refused
+	config := test_config(f)
+	config.state_path = path
+	identity := state_identity(config)
+	defer for value in identity {
+		delete(value, heap)
+	}
+	text := fmt.tprintf(
+		"rivet envoy state 1\nkey 0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f\nhost %s\nboot %s\nendpoint %s\nnamespace %s\npool %s\nactor %s 5\n",
+		identity[.Host],
+		identity[.Boot],
+		identity[.Endpoint],
+		identity[.Namespace],
+		identity[.Pool],
+		refused,
+	)
+	testing.expect(t, os.write_entire_file(path, transmute([]byte)text) == nil)
+
+	registry: Registry
+	test_registry(&registry, {}, {})
+	defer test_registry_destroy(&registry)
+	s := Served{registry = &registry, config = config}
+	served_start(&s)
+	defer served_join(&s)
+
+	fourth := fake_wait(f, proc(f: ^Fake_Engine) -> i64 { return f.connected_at if len(f.keys) > ORPHAN_LOST_CONNECTIONS else 0 }, 20_000)
+	testing.expect(t, fourth != 0, "the envoy connects again after the connections the report ended")
+	time.sleep(300 * time.Millisecond)
+	sync.mutex_lock(&f.mutex)
+	testing.expectf(t, f.reports == ORPHAN_LOST_CONNECTIONS, "the report is made on %d connections, then no more: %d", ORPHAN_LOST_CONNECTIONS, f.reports)
+	testing.expect(t, len(f.keys) > 0 && f.keys[0] == "0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f", "under the key the file kept")
+	sync.mutex_unlock(&f.mutex)
+
+	returned := served_drain(&s, 3_000)
+	testing.expect(t, returned != 0, "serve returns")
+	written, read_err := os.read_entire_file(path, context.temp_allocator)
+	testing.expect(t, read_err == nil && !strings.contains(string(written), refused), "the state file no longer has it")
 }

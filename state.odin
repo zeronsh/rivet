@@ -125,7 +125,14 @@ Orphan :: struct {
 	actor_id:       string,
 	generation:     u32,
 	reported_at_ms: i64, // on this connection, not yet acknowledged; 0 before
+	unacknowledged: int, // connections that ended with the report made on them and not acknowledged
 }
+
+// How many connections may end with an orphan's report made on them and not acknowledged before it is let go of. The
+// engine acknowledges a report within milliseconds; one it refuses instead ends the connection (an id it cannot read,
+// say), and would on every connection, for ever, were the report made again on each.
+@(private)
+ORPHAN_LOST_CONNECTIONS :: 3
 
 @(private)
 State_Field :: enum {
@@ -374,7 +381,11 @@ state_parse :: proc(text: string, identity: [State_Field]string) -> (key: string
 			if !decoded || actor_id == "" || !parsed || generation > u64(max(u32)) {
 				return "", nil, "it is damaged"
 			}
-			append(&hosted, Orphan{actor_id = actor_id, generation = u32(generation)})
+			if !actor_id_valid(actor_id) {
+				return "", nil, "an actor id in it is not one the engine makes"
+			}
+			// As the engine writes it, which is how its commands name the actor.
+			append(&hosted, Orphan{actor_id = strings.to_lower(actor_id, context.temp_allocator), generation = u32(generation)})
 			continue line_loop
 		}
 		for field_name, field in STATE_FIELD_NAMES {
@@ -403,7 +414,42 @@ state_parse :: proc(text: string, identity: [State_Field]string) -> (key: string
 	return key, hosted[:], ""
 }
 
-@(private = "file")
+// Whether `id` is an actor id as the engine makes one, and reads one (rivet_util_id's Id::from_str): 30 base36 digits,
+// least significant first, either case, of a number of 19 bytes, of which the first, the least significant, is the
+// version, 1. The engine ends the connection an event naming anything else comes on ("unsupported ID version: 255",
+// say), every time it comes.
+@(private)
+actor_id_valid :: proc(id: string) -> bool {
+	if len(id) != 30 {
+		return false
+	}
+	value: [19]byte // least significant first
+	for i := len(id) - 1; i >= 0; i -= 1 {
+		digit: u32
+		switch c := id[i]; c {
+		case '0' ..= '9':
+			digit = u32(c - '0')
+		case 'a' ..= 'z':
+			digit = u32(c - 'a') + 10
+		case 'A' ..= 'Z':
+			digit = u32(c - 'A') + 10
+		case:
+			return false
+		}
+		carry := digit
+		for &b in value {
+			v := u32(b) * 36 + carry
+			b = u8(v & 0xFF)
+			carry = v >> 8
+		}
+		if carry != 0 {
+			return false // more than 19 bytes
+		}
+	}
+	return value[0] == 1
+}
+
+@(private)
 state_raise_floor :: proc(state: ^Envoy_State, actor_id: string, generation: u32) {
 	if floor, has := state.floors[actor_id]; has {
 		state.floors[actor_id] = max(floor, generation)
@@ -455,12 +501,24 @@ state_acknowledged_locked :: proc(envoy: ^Envoy, checkpoint: protocol.Actor_Chec
 	}
 }
 
-// The connection the orphans were reported on is gone: they are reported again on the next. Called with the envoy's
-// mutex held.
+// The connection the orphans were reported on is gone: they are reported again on the next, unless this is the
+// ORPHAN_LOST_CONNECTIONS-th connection that ended with an orphan's report on it and not acknowledged, which lets go
+// of it (its floor stays). Called with the envoy's mutex held.
 @(private)
 state_session_lost_locked :: proc(envoy: ^Envoy) {
-	for &orphan in envoy.state.orphans {
+	state := &envoy.state
+	for i := len(state.orphans) - 1; i >= 0; i -= 1 {
+		orphan := &state.orphans[i]
+		if orphan.reported_at_ms == 0 {
+			continue
+		}
 		orphan.reported_at_ms = 0
+		orphan.unacknowledged += 1
+		if orphan.unacknowledged >= ORPHAN_LOST_CONNECTIONS {
+			log.warnf("rivet: letting go of the report that actor %s generation %d stopped: %d connections ended with it made and not acknowledged", orphan.actor_id, orphan.generation, orphan.unacknowledged)
+			delete(orphan.actor_id, runtime.heap_allocator())
+			ordered_remove(&state.orphans, i)
+		}
 	}
 }
 

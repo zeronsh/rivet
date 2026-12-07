@@ -52,11 +52,14 @@ state_file_keeps_the_key_and_what_was_hosted :: proc(t: ^testing.T) {
 	defer state_dir_remove(dir)
 	path := fmt.tprintf("%s/envoy", dir.path)
 
+	a, b := test_actor_id(1), test_actor_id(2)
+	defer delete(a, runtime.heap_allocator())
+	defer delete(b, runtime.heap_allocator())
 	first := state_envoy(path)
 	testing.expect(t, state_open(first))
 	key := strings.clone(first.key, context.temp_allocator)
-	add_orphan(first, "abc123", 4)
-	add_orphan(first, "with space/and%percent\n", 7)
+	add_orphan(first, a, 4)
+	add_orphan(first, b, 7)
 	state_save(first)
 	state_envoy_close(first) // the writer writes what it was given last
 
@@ -69,14 +72,14 @@ state_file_keeps_the_key_and_what_was_hosted :: proc(t: ^testing.T) {
 	testing.expect_value(t, second.key, key)
 	testing.expect_value(t, len(second.state.orphans), 2)
 	if len(second.state.orphans) == 2 {
-		testing.expect_value(t, second.state.orphans[0].actor_id, "abc123")
+		testing.expect_value(t, second.state.orphans[0].actor_id, a)
 		testing.expect_value(t, second.state.orphans[0].generation, 4)
-		testing.expect_value(t, second.state.orphans[1].actor_id, "with space/and%percent\n")
+		testing.expect_value(t, second.state.orphans[1].actor_id, b)
 		testing.expect_value(t, second.state.orphans[1].generation, 7)
 	}
-	testing.expect(t, state_below_floor_locked(second, "abc123", 4), "a start of a generation reported stopped is dropped")
-	testing.expect(t, state_below_floor_locked(second, "abc123", 3), "and of an older one")
-	testing.expect(t, !state_below_floor_locked(second, "abc123", 5), "not of a newer one")
+	testing.expect(t, state_below_floor_locked(second, a, 4), "a start of a generation reported stopped is dropped")
+	testing.expect(t, state_below_floor_locked(second, a, 3), "and of an older one")
+	testing.expect(t, !state_below_floor_locked(second, a, 5), "not of a newer one")
 	testing.expect(t, !state_below_floor_locked(second, "other", 0), "nor of another actor")
 }
 
@@ -119,9 +122,11 @@ state_file_written_elsewhere_is_not_taken_back :: proc(t: ^testing.T) {
 	defer state_dir_remove(dir)
 	path := fmt.tprintf("%s/envoy", dir.path)
 
+	id := test_actor_id(1)
+	defer delete(id, runtime.heap_allocator())
 	first := state_envoy(path)
 	testing.expect(t, state_open(first))
-	add_orphan(first, "abc123", 4)
+	add_orphan(first, id, 4)
 	state_save(first)
 	key := strings.clone(first.key, context.temp_allocator)
 	state_envoy_close(first)
@@ -153,10 +158,17 @@ state_file_damaged_is_not_taken_back :: proc(t: ^testing.T) {
 		value = fmt.tprintf("v%d", int(field))
 	}
 	head := "rivet envoy state 1\nkey 0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f\nhost v0\nboot v1\nendpoint v2\nnamespace v3\npool v4\n"
-	key, orphans, why := state_parse(fmt.tprintf("%sactor abc 3\n", head), identity)
+	// Two ids an engine made, the second in capitals (as the engine reads one too, and as no file is written).
+	key, orphans, why := state_parse(fmt.tprintf("%sactor p69u98n8ct141bhhpt8pjf8iepbl00 3\nactor XOGIHM3PEK2PXJBC73EVNB1LUXBL00 4\n", head), identity)
 	testing.expect_value(t, why, "")
 	testing.expect_value(t, key, "0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f")
-	testing.expect_value(t, len(orphans), 1)
+	testing.expect_value(t, len(orphans), 2)
+	if len(orphans) == 2 {
+		testing.expect_value(t, orphans[0].actor_id, "p69u98n8ct141bhhpt8pjf8iepbl00")
+		testing.expect_value(t, orphans[1].actor_id, "xogihm3pek2pxjbc73evnb1luxbl00")
+	}
+	bad_version := test_actor_id(1, version = 255)
+	defer delete(bad_version, runtime.heap_allocator())
 
 	Case :: struct {
 		text, why: string,
@@ -169,6 +181,8 @@ state_file_damaged_is_not_taken_back :: proc(t: ^testing.T) {
 		{fmt.tprintf("%sactor abc 99999999999\n", head), "it is damaged"},
 		{fmt.tprintf("%sactor  3\n", head), "it is damaged"},
 		{fmt.tprintf("%sactor a%%zz 3\n", head), "it is damaged"},
+		{fmt.tprintf("%sactor abc 3\n", head), "an actor id in it is not one the engine makes"},
+		{fmt.tprintf("%sactor %s 3\n", head, bad_version), "an actor id in it is not one the engine makes"},
 		{fmt.tprintf("%skey 0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f\n", head), "it is damaged"},
 		{fmt.tprintf("%shost v0\n", head), "it is damaged"},
 		{fmt.tprintf("%swhat 1\n", head), "it is damaged"},
@@ -191,6 +205,83 @@ state_file_damaged_is_not_taken_back :: proc(t: ^testing.T) {
 	defer state_envoy_close(envoy)
 	testing.expect(t, state_open(envoy))
 	testing.expect(t, envoy.key != "0b6a5bd8-4d2d-4b8a-9d51-6f0f6c1d2e3f" && envoy.key != "")
+}
+
+// An actor id is read as the engine reads one (rivet_util_id's Id::from_str): what it would not read, a report naming it
+// would have the engine end the connection, on every connection.
+@(test)
+actor_ids_are_read_as_the_engine_reads_them :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	for id in ([]string{"p69u98n8ct141bhhpt8pjf8iepbl00", "xogihm3pek2pxjbc73evnb1luxbl00", "XOGIHM3PEK2PXJBC73EVNB1LUXBL00"}) {
+		testing.expectf(t, actor_id_valid(id), "%s, an engine's", id)
+	}
+	for seed in u64(0) ..< 64 {
+		id := test_actor_id(seed)
+		testing.expectf(t, actor_id_valid(id), "%s, made as the engine makes one", id)
+		delete(id, heap)
+	}
+	everything: [19]byte = 0xFF
+	everything[0] = 1
+	largest := test_id_text(everything)
+	testing.expectf(t, actor_id_valid(largest), "%s, the largest", largest)
+	for version in ([]u8{0, 2, 255}) {
+		id := test_actor_id(7, version)
+		testing.expectf(t, !actor_id_valid(id), "%s, of version %d", id, version)
+		delete(id, heap)
+	}
+	for id in ([]string{
+		"",
+		"abc123",
+		"p69u98n8ct141bhhpt8pjf8iepbl0", // 29 digits
+		"p69u98n8ct141bhhpt8pjf8iepbl000", // 31
+		"p69u98n8ct141bhhpt8pjf8iep-l00", // not base36
+		"p69u98n8ct141bhhpt8pjf8iep l00",
+		"1zzzzzzzzzzzzzzzzzzzzzzzzzzzzz", // more than 19 bytes
+	}) {
+		testing.expectf(t, !actor_id_valid(id), "%q", id)
+	}
+}
+
+// A report the engine has not acknowledged by the end of a connection is made again on the next, but only on so many:
+// one the engine ends every connection over would otherwise have it made for ever.
+@(test)
+orphan_report_let_go_of_after_so_many_lost_connections :: proc(t: ^testing.T) {
+	heap := runtime.heap_allocator()
+	envoy := state_envoy("")
+	defer state_envoy_close(envoy)
+	testing.expect(t, state_open(envoy))
+	envoy.outbox = make([dynamic][]byte, heap)
+	defer {
+		for frame in envoy.outbox {
+			delete(frame, heap)
+		}
+		delete(envoy.outbox)
+	}
+	kept, refused := test_actor_id(1), test_actor_id(2)
+	defer delete(kept, heap)
+	defer delete(refused, heap)
+	add_orphan(envoy, kept, 3)
+	add_orphan(envoy, refused, 5)
+	state_raise_floor(&envoy.state, refused, 5)
+
+	for connection in 1 ..= ORPHAN_LOST_CONNECTIONS {
+		testing.expectf(t, len(envoy.state.orphans) >= 1 && envoy.state.orphans[len(envoy.state.orphans) - 1].actor_id == refused, "connection %d: the report is made", connection)
+		state_report_orphans_locked(envoy)
+		if connection == 1 {
+			state_acknowledged_locked(envoy, {actor_id = kept, generation = 3})
+			testing.expect_value(t, len(envoy.state.orphans), 1)
+		}
+		state_session_lost_locked(envoy)
+	}
+	testing.expect_value(t, len(envoy.state.orphans), 0)
+	testing.expect(t, state_below_floor_locked(envoy, refused, 5), "a start replayed for its generation is still dropped")
+
+	// Lost connections it was not reported on (the engine never said Init) do not count.
+	add_orphan(envoy, kept, 4)
+	for _ in 0 ..< 2 * ORPHAN_LOST_CONNECTIONS {
+		state_session_lost_locked(envoy)
+	}
+	testing.expect_value(t, len(envoy.state.orphans), 1)
 }
 
 @(test)
