@@ -90,7 +90,7 @@ Envoy_State :: struct {
 	floors:      map[string]u32, // by actor: the highest generation reported stopped, whose starts are dropped
 	submitted:   [dynamic]byte, // what was last given the writer
 	seen:        State_Seen, // what the hosted set was judged by when last written
-	retry_at_ms: i64,
+	retry_at_ms: i64, // mono_ms
 	writer:      ^thread.Thread,
 	writing:     State_Writing,
 }
@@ -581,7 +581,7 @@ state_save :: proc(envoy: ^Envoy) {
 	sync.mutex_lock(&state.writing.mutex)
 	failed := state.writing.failed
 	sync.mutex_unlock(&state.writing.mutex)
-	now := now_ms()
+	now := mono_ms()
 	b: strings.Builder
 	{
 		async.mutex_lock(&envoy.mutex)
