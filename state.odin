@@ -34,7 +34,10 @@ generation reported stopped, or an older one, is dropped: that generation has en
 
 The file is for one host and the processes on it, one at a time: it is on local disk and never copied. Two processes
 under one key would each be taken for the other. So a process holds `<file>.lock` locked (flock) while it runs, and a
-second one given the same file, in this process or another, refuses to start. A lock holds only within one kernel, so
+second one given the same file, in this process or another, refuses to start. The lock file is never deleted, by the
+envoy or anyone: a process holds its lock on the file it opened, and one deleted or replaced while it is held leaves
+the next process to lock another file at the path and start too. A process takes the lock only on the file still at
+the path once it has locked it, so that one deleted or replaced as it is locked is not taken for held. A lock holds only within one kernel, so
 the file also says which host and which boot of it wrote it, and for which engine, namespace and pool: a file written
 elsewhere (a restored snapshot, a volume attached to another machine, a copy) or before the machine last started is not
 taken back, and the process starts under a new key, as without a file. So is a file that is not one, or is damaged.
@@ -235,39 +238,73 @@ state_open :: proc(envoy: ^Envoy) -> bool {
 	return true
 }
 
+// How many times the lock file is opened and locked before giving up on its being deleted or replaced each time.
+@(private = "file")
+STATE_LOCK_TRIES :: 8
+
+// Called between the lock file's open and its flock, on this thread: for a test to delete or replace the file there.
+@(private, thread_local)
+state_lock_between: proc(lock_path: string)
+
+// Locks `<file>.lock`, which is never deleted: a lock on a file deleted or replaced while it is held is no lock on the
+// file at the path, which the next process opens, and locks too. The file at the path is locked, then, and only if it
+// is still the one at the path once locked, as it may not be if it was deleted or replaced between the open and the
+// flock (the file locked is then let go of, and the path opened again).
 @(private = "file")
 state_lock :: proc(state: ^Envoy_State) -> bool {
 	lock_path := strings.concatenate({state.path, ".lock"}, context.temp_allocator)
-	fd := posix.open(strings.clone_to_cstring(lock_path, context.temp_allocator), {.RDWR, .CREAT, .CLOEXEC}, {.IRUSR, .IWUSR})
-	if fd < 0 {
-		log.errorf("rivet: cannot open the envoy state file's lock %s: %s", lock_path, posix.strerror(posix.errno()))
-		return false
+	lock_cpath := strings.clone_to_cstring(lock_path, context.temp_allocator)
+	for _ in 0 ..< STATE_LOCK_TRIES {
+		fd := posix.open(lock_cpath, {.RDWR, .CREAT, .CLOEXEC}, {.IRUSR, .IWUSR})
+		if fd < 0 {
+			log.errorf("rivet: cannot open the envoy state file's lock %s: %s", lock_path, posix.strerror(posix.errno()))
+			return false
+		}
+		if between := state_lock_between; between != nil {
+			between(lock_path)
+		}
+		stat: posix.stat_t
+		if posix.fstat(fd, &stat) != .OK {
+			log.errorf("rivet: cannot open the envoy state file's lock %s: %s", lock_path, posix.strerror(posix.errno()))
+			posix.close(fd)
+			return false
+		}
+		id := State_Lock_Id{u64(stat.st_dev), u64(stat.st_ino)}
+		sync.mutex_lock(&held_locks_mutex)
+		if slice.contains(held_locks[:], id) {
+			sync.mutex_unlock(&held_locks_mutex)
+			log.errorf("rivet: another envoy in this process holds the envoy state file %s", state.path)
+			posix.close(fd)
+			return false
+		}
+		if flock(fd, LOCK_EX | LOCK_NB) != 0 {
+			sync.mutex_unlock(&held_locks_mutex)
+			log.errorf("rivet: another process holds the envoy state file %s: %s", state.path, posix.strerror(posix.errno()))
+			posix.close(fd)
+			return false
+		}
+		at_path: posix.stat_t
+		if posix.stat(lock_cpath, &at_path) == .OK {
+			if (State_Lock_Id{u64(at_path.st_dev), u64(at_path.st_ino)}) == id {
+				if held_locks == nil {
+					held_locks = make([dynamic]State_Lock_Id, runtime.heap_allocator())
+				}
+				append(&held_locks, id)
+				sync.mutex_unlock(&held_locks_mutex)
+				state.lock_fd, state.lock_id = fd, id
+				return true
+			}
+		} else if posix.errno() != .ENOENT {
+			sync.mutex_unlock(&held_locks_mutex)
+			log.errorf("rivet: cannot look at the envoy state file's lock %s: %s", lock_path, posix.strerror(posix.errno()))
+			posix.close(fd)
+			return false
+		}
+		sync.mutex_unlock(&held_locks_mutex)
+		posix.close(fd) // the file locked is no longer the one at the path: let go of it, and open the path again
 	}
-	stat: posix.stat_t
-	if posix.fstat(fd, &stat) != .OK {
-		log.errorf("rivet: cannot open the envoy state file's lock %s: %s", lock_path, posix.strerror(posix.errno()))
-		posix.close(fd)
-		return false
-	}
-	id := State_Lock_Id{u64(stat.st_dev), u64(stat.st_ino)}
-	sync.mutex_lock(&held_locks_mutex)
-	defer sync.mutex_unlock(&held_locks_mutex)
-	if slice.contains(held_locks[:], id) {
-		log.errorf("rivet: another envoy in this process holds the envoy state file %s", state.path)
-		posix.close(fd)
-		return false
-	}
-	if flock(fd, LOCK_EX | LOCK_NB) != 0 {
-		log.errorf("rivet: another process holds the envoy state file %s: %s", state.path, posix.strerror(posix.errno()))
-		posix.close(fd)
-		return false
-	}
-	if held_locks == nil {
-		held_locks = make([dynamic]State_Lock_Id, runtime.heap_allocator())
-	}
-	append(&held_locks, id)
-	state.lock_fd, state.lock_id = fd, id
-	return true
+	log.errorf("rivet: cannot lock the envoy state file's lock %s: it was deleted or replaced each time it was locked (it must not be deleted)", lock_path)
+	return false
 }
 
 // The whole file, "" if there is none: false if it cannot be read.

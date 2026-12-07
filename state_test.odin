@@ -116,6 +116,72 @@ state_file_is_held_by_one_envoy :: proc(t: ^testing.T) {
 	testing.expect_value(t, third.key, key)
 }
 
+// What a test does between an envoy's open of its lock file and its flock (state_lock_between).
+@(private = "file", thread_local)
+lock_between: struct {
+	second: ^Envoy, // opened with the file there, if set
+	opened: bool,
+}
+
+@(private = "file")
+lock_is_held_at :: proc(path: string) -> bool {
+	fd := posix.open(strings.clone_to_cstring(fmt.tprintf("%s.lock", path), context.temp_allocator), {.RDWR, .CLOEXEC})
+	if fd < 0 {
+		return false
+	}
+	defer posix.close(fd)
+	return flock(fd, LOCK_EX | LOCK_NB) != 0
+}
+
+// The lock file is deleted, and another envoy makes and locks a new one at its path, between an envoy's open of the
+// lock file and its flock: the envoy locks the file it opened, no longer the one at the path, and refuses the state
+// file rather than take that for holding it while the other holds the lock at the path.
+@(test)
+state_file_lock_replaced_as_it_is_taken_is_not_held :: proc(t: ^testing.T) {
+	dir := state_dir_make(t)
+	defer state_dir_remove(dir)
+	path := fmt.tprintf("%s/envoy", dir.path)
+
+	lock_between = {second = state_envoy(path)}
+	state_lock_between = proc(lock_path: string) {
+		state_lock_between = nil
+		posix.unlink(strings.clone_to_cstring(lock_path, context.temp_allocator))
+		lock_between.opened = state_open(lock_between.second)
+	}
+	defer state_lock_between = nil
+	first := state_envoy(path)
+	first_opened: bool
+	{
+		context.logger = log.nil_logger() // the refusal is said as an error, which would fail the test
+		first_opened = state_open(first)
+	}
+	testing.expect(t, lock_between.opened, "the envoy that made the new lock file takes the state file")
+	testing.expect(t, !first_opened, "the envoy whose lock file was replaced as it locked it refuses the state file")
+	testing.expect(t, lock_is_held_at(path), "the lock at the path is held, as another process would find it")
+	state_envoy_close(first)
+	state_envoy_close(lock_between.second)
+	lock_between = {}
+}
+
+// The lock file is deleted between an envoy's open of it and its flock: the envoy locks the file that then takes its
+// path, and holds the lock there, rather than one on a file no other process can open.
+@(test)
+state_file_lock_deleted_as_it_is_taken_is_taken_at_its_path :: proc(t: ^testing.T) {
+	dir := state_dir_make(t)
+	defer state_dir_remove(dir)
+	path := fmt.tprintf("%s/envoy", dir.path)
+
+	state_lock_between = proc(lock_path: string) {
+		state_lock_between = nil
+		posix.unlink(strings.clone_to_cstring(lock_path, context.temp_allocator))
+	}
+	defer state_lock_between = nil
+	envoy := state_envoy(path)
+	defer state_envoy_close(envoy)
+	testing.expect(t, state_open(envoy), "the envoy takes the state file")
+	testing.expect(t, lock_is_held_at(path), "the lock at the path is held, as another process would find it")
+}
+
 @(test)
 state_file_written_elsewhere_is_not_taken_back :: proc(t: ^testing.T) {
 	dir := state_dir_make(t)
