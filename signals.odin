@@ -4,6 +4,7 @@ import "base:runtime"
 import "core:sync"
 import "core:sys/posix"
 import "core:thread"
+import "core:time"
 
 /*
 How serve hears SIGTERM and SIGINT. While any envoy serves, a handler of its own is installed for both (sigaction), and
@@ -193,8 +194,12 @@ watch_signals :: proc() {
 	w := &signal_watch
 	for {
 		fds := [1]posix.pollfd{{fd = w.pipe[0], events = {.IN}}}
-		if posix.poll(raw_data(fds[:]), 1, -1) < 0 && posix.errno() != .EINTR {
-			continue
+		if posix.poll(raw_data(fds[:]), 1, -1) < 0 {
+			if posix.errno() != .EINTR {
+				// Not for a signal (out of memory for the poll, say): tried again a little later, rather than at once and
+				// for as long as it fails. The pipe is read below either way, should a signal have come.
+				time.sleep(100 * time.Millisecond)
+			}
 		}
 		buffer: [64]byte
 		for posix.read(w.pipe[0], raw_data(buffer[:]), len(buffer)) > 0 {
