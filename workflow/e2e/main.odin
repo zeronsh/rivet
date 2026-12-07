@@ -138,7 +138,7 @@ main :: proc() {
 
 	key := fmt.tprintf("wf-%d", time.to_unix_nanoseconds(time.now()))
 	handle := rivet.get_or_create(client, wfprobe, key)
-	first, first_err := rivet.call(handle, status, {})
+	_, first_err := rivet.call(handle, status, {})
 	check("actor answers", first_err == nil, first_err)
 	parked: Status
 	for _ in 0 ..< 40 {

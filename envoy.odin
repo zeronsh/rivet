@@ -3,6 +3,7 @@ package rivet
 import "base:runtime"
 import "core:container/queue"
 import "core:encoding/uuid"
+import "core:crypto"
 import "core:fmt"
 import "core:log"
 import "core:math/rand"
@@ -12,7 +13,6 @@ import "core:os"
 import "core:strconv"
 import "core:strings"
 import "core:sync"
-import "core:sys/posix"
 import "core:thread"
 import "core:time"
 import "pkg:github.com/zeronsh/odinlibs/bare"
@@ -35,6 +35,10 @@ Config :: struct {
 	pool:      string,
 	region:    string,
 	version:   u32,
+	// A file the envoy keeps its key in, with the actors it hosts, so that the next process takes them back at once
+	// after this one is killed (see state.odin). Unset, it takes a new key each time, as RivetKit's does, and the
+	// engine gives its actors to another envoy once it holds this one lost.
+	state_path: string,
 	workers:   int, // unused: every actor's jobs run as async tasks, as many at once as there are actors
 }
 
@@ -47,6 +51,7 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 		pool      = client.pool,
 		region    = os.get_env("RIVET_REGION", allocator),
 		version   = 1,
+		state_path = os.get_env("RIVET_ENVOY_STATE", allocator),
 		workers   = DEFAULT_WORKERS,
 	}
 	if text := os.get_env("RIVET_NODE_VERSION", context.temp_allocator); text != "" {
@@ -57,23 +62,134 @@ config_from_env :: proc(allocator := context.allocator) -> (config: Config, ok: 
 	return config, true
 }
 
-// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained. Every actor's jobs
-// and tasks run as async tasks: called off a task, it starts a runtime for them (async.run), and returns once
-// everything in it has ended.
+// Hosts the registry's actors for the engine until told to stop (SIGTERM, SIGINT), and drained: the drain lasts no
+// longer than the engine's drain period and stop threshold (30 s unless set) from when it is told to stop, and with the
+// engine out of reach it waits for it until then, and ends without it. A second signal during the drain ends the process
+// at once; once serve has returned, the signals do what they did before it (signals.odin).
+//
+// Every actor's jobs and tasks run as async tasks: called off a task, serve starts a runtime for them (async.run) on a
+// thread of its own, and called on one, it uses the caller's. When serve ends, whatever of the actors still runs is
+// aborted, and its tasks, whose waits through async end at once, are waited for ACTOR_TASKS_GRACE_MS. A handler that
+// blocks its thread past that (time.sleep, a synchronous library, a loop) is left running: serve returns without it,
+// with .Timed_Out, and leaves (leaks) the envoy and the actors, and their lock on the state file, rather than free them
+// under it. The registry must then outlive it. Called on a task, the caller's runtime still waits for such a handler
+// before async.run returns; and a handler that blocks the very thread serve's task is on holds serve too.
+//
+// Nothing else of the caller's is used once serve has returned: serve keeps a copy of the config, and the session and the
+// actors run in a context of serve's own (serve_context): the heap's allocator, the system's random generator, and a
+// logger that passes on to the caller's until serve returns, and writes to stderr after, for what serve leaves running.
 serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !async.in_task() {
-		result, err := async.run(serve, registry, config)
-		if err != nil {
-			return Transport_Error.Failed
-		}
-		return result
+		return serve_on_thread(registry, config)
 	}
+	return serve_in_task(registry, config, nil)
+}
+
+// How long, once the actors that still run are aborted as serve ends, their tasks are waited for. Those that wait through
+// async end at once; one that blocks its thread is left running after this.
+@(private)
+ACTOR_TASKS_GRACE_MS :: 1_000
+
+// serve off a task: async.run on a thread of its own, which a handler that blocks its thread keeps from returning (it
+// waits for every task), and which is left behind then.
+@(private)
+Serve_Run :: struct {
+	registry:   ^Registry,
+	config:     Config,
+	log:        Serve_Log,
+	result:     Error,
+	ended:      sync.Sema, // posted as async.run has returned
+	give_up_at: i64, // mono_ms, atomic: when the runtime is no longer waited for, once the session has ended (end_actors)
+	refs:       int,
+}
+
+// For tests, which have a handler on serve's own thread so: while above 0, serve's own runtime has one loop, rather than
+// one per core. Each test that needs it adds one until its serve's runtime has started.
+@(private)
+serve_one_loop: int
+
+@(private)
+serve_on_thread :: proc(registry: ^Registry, config: Config) -> Error {
 	heap := runtime.heap_allocator()
+	run := new(Serve_Run, heap)
+	run.registry, run.config, run.refs = registry, config, 2
+	run.log.next = context.logger
+	release :: proc(run: ^Serve_Run) {
+		if sync.atomic_sub(&run.refs, 1) == 1 {
+			free(run, runtime.heap_allocator())
+		}
+	}
+	runner: ^thread.Thread
+	{
+		// The thread is serve's, as is its context: it may be left behind.
+		context = serve_context(&run.log)
+		runner = thread.create_and_start_with_poly_data(run, proc(run: ^Serve_Run) {
+			result, err := async.run(proc(run: ^Serve_Run) -> Error {
+				return serve_in_task(run.registry, run.config, run)
+			}, run, async.Options{loops = 1 if sync.atomic_load(&serve_one_loop) > 0 else 0})
+			run.result = result if err == nil else Transport_Error.Failed
+			sync.sema_post(&run.ended)
+			release(run)
+		}, context)
+	}
+	if runner == nil {
+		release(run)
+		release(run)
+		return .Failed
+	}
+	for {
+		if sync.sema_wait_with_timeout(&run.ended, 50 * time.Millisecond) {
+			thread.destroy(runner) // joins it: it has posted
+			result := run.result
+			release(run)
+			return result
+		}
+		if at := sync.atomic_load(&run.give_up_at); at != 0 && mono_ms() >= at {
+			log.errorf("rivet: serve returns with the actors' tasks still running, left behind: a handler blocks its thread")
+			serve_log_detach(&run.log)
+			release(run) // the thread, and what it holds, are left
+			return .Timed_Out
+		}
+	}
+}
+
+@(private)
+serve_in_task :: proc(registry: ^Registry, config: Config, run: ^Serve_Run) -> Error {
+	heap := runtime.heap_allocator()
+	// Left, with everything it holds, if an actor's task is still running as serve returns (end_actors).
+	left := false
+	serve_log: ^Serve_Log
+	if run != nil {
+		serve_log = &run.log // its thread's context is serve's already, and serve_on_thread lets the caller's logger go
+	} else {
+		serve_log = new(Serve_Log, heap)
+		serve_log.next = context.logger
+		context = serve_context(serve_log)
+	}
+	defer if run == nil {
+		if left {
+			serve_log_detach(serve_log) // and left, as what serve leaves running logs through it
+		} else {
+			free(serve_log, heap)
+		}
+	}
 	envoy := new(Envoy, heap)
-	defer free(envoy, heap)
+	defer if !left {
+		free(envoy, heap)
+	}
 	envoy.registry = registry
-	envoy.config = config
-	envoy.key = new_envoy_key()
+	envoy.config = config_clone(config, heap)
+	defer if !left {
+		config_destroy(&envoy.config, heap)
+	}
+	envoy.run = run
+	opened := state_open(envoy)
+	defer if !left {
+		state_close(envoy)
+	}
+	if !opened {
+		return .Failed
+	}
 	envoy.metadata = {envoy_lost_threshold = 40_000, actor_stop_threshold = 30_000}
 	envoy.instances = make(map[string]^Instance, heap)
 	envoy.live = make(map[u64]^Instance, heap)
@@ -83,7 +199,7 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	envoy.streams = make(map[Tunnel_Key]^Response_Stream, heap)
 	envoy.outbox = make([dynamic][]byte, 0, 16, heap)
 	envoy.retired = make([dynamic]^Instance, heap)
-	defer {
+	defer if !left {
 		delete(envoy.instances)
 		delete(envoy.live)
 		delete(envoy.pending)
@@ -96,41 +212,36 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	if !session_wait_init(&envoy.waiter) {
 		return .Failed
 	}
-	defer session_wait_destroy(&envoy.waiter)
-	if posix.pipe(&envoy.signals) != .OK {
+	defer if !left {
+		session_wait_destroy(&envoy.waiter)
+	}
+	if !signals_watch(envoy) {
+		log.error("rivet: cannot watch for SIGTERM and SIGINT")
 		return .Failed
 	}
-	defer {
-		posix.close(envoy.signals[0])
-		posix.close(envoy.signals[1])
-	}
-	posix.fcntl(envoy.signals[0], .SETFL, posix.O_NONBLOCK)
-	posix.fcntl(envoy.signals[1], .SETFL, posix.O_NONBLOCK)
-
-	active_envoy = envoy
-	posix.signal(.SIGTERM, on_terminate)
-	posix.signal(.SIGINT, on_terminate)
-	// The engine's connection is kept on a thread of its own, as is the watch on the signal pipe: never held up by a
-	// handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of that
-	// loop. The actors' jobs and tasks are started in this runtime.
+	defer signals_unwatch(envoy) // before the envoy is freed, should the session not have (it does as it ends)
+	// The engine's connection is kept on a thread of its own, as is the watch for signals (signals.odin): never held up
+	// by a handler that blocks its loop's thread (time.sleep, a synchronous library), which would hold up every task of
+	// that loop. The actors' jobs and tasks are started in this runtime.
 	envoy.runtime = async.this_runtime()
 	// The runtime is driven from that thread, which every wait in it may be ended by: none is a deadlock.
 	async.woken_by_thread()
-	signals := thread.create_and_start_with_poly_data(envoy, watch_signals, context)
 	session := thread.create_and_start_with_poly_data(envoy, proc(envoy: ^Envoy) {
 		async.use_runtime(envoy.runtime)
 		envoy.result = keep_session(envoy)
+		// The session has ended, and no signal has the envoy drain any more: its signals are put back now, as serve's
+		// task may be held up past serve's return (a handler blocking its thread), and the deferred call never come.
+		signals_unwatch(envoy)
+		if run := envoy.run; run != nil {
+			// Should serve's task be held up (a handler blocking its thread) before it reaches end_actors, which counts
+			// it again from its start, serve_on_thread returns without it then.
+			sync.atomic_store(&run.give_up_at, mono_ms() + ACTOR_TASKS_GRACE_MS + 500)
+		}
 		async.thread_end()
 		async.sema_post(&envoy.session_done)
 	}, context)
-	if signals == nil || session == nil {
-		sync.atomic_store(&envoy.finished, true)
-		stop_watching_signals(envoy, signals)
-		if session != nil {
-			async.shield()
-			async.sema_wait(&envoy.session_done)
-			thread.destroy(session)
-		}
+	if session == nil {
+		left = !end_actors(envoy)
 		return .Failed
 	}
 	if async.sema_wait(&envoy.session_done) != nil {
@@ -141,8 +252,129 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 		async.sema_wait(&envoy.session_done)
 	}
 	thread.destroy(session) // joins it: it has posted already
-	stop_watching_signals(envoy, signals)
+	if !end_actors(envoy) {
+		left = true
+		return .Timed_Out
+	}
 	return envoy.result
+}
+
+// The context the session and the actors run in: nothing of the caller's, which may free what it has once serve returns,
+// while serve leaves a handler running (one that blocks its thread). The temporary allocator is each thread's and each
+// task's own still.
+@(private)
+serve_context :: proc(log: ^Serve_Log) -> runtime.Context {
+	c := context
+	c.allocator = runtime.heap_allocator()
+	c.random_generator = crypto.random_generator()
+	c.logger = {procedure = serve_log_proc, data = log, lowest_level = log.next.lowest_level, options = log.next.options}
+	return c
+}
+
+// The logger serve's context has: the caller's until serve returns, and stderr after.
+@(private)
+Serve_Log :: struct {
+	mutex:    sync.RW_Mutex,
+	next:     runtime.Logger, // the caller's
+	detached: bool, // serve has returned: next is not touched any more
+}
+
+@(private)
+serve_log_proc :: proc(data: rawptr, level: runtime.Logger_Level, text: string, options: runtime.Logger_Options, location := #caller_location) {
+	l := (^Serve_Log)(data)
+	sync.rw_mutex_shared_lock(&l.mutex)
+	defer sync.rw_mutex_shared_unlock(&l.mutex)
+	if !l.detached {
+		if l.next.procedure != nil {
+			l.next.procedure(l.next.data, level, text, options, location)
+		}
+		return
+	}
+	fmt.eprintf("[%v] %s\n", level, text)
+}
+
+// Lets the caller's logger go, once what logs through it now has: before serve returns, leaving tasks running.
+@(private)
+serve_log_detach :: proc(l: ^Serve_Log) {
+	sync.rw_mutex_lock(&l.mutex)
+	l.detached = true
+	sync.rw_mutex_unlock(&l.mutex)
+}
+
+// A copy of the config whose strings are the envoy's: those the caller gave may be freed once serve returns (while serve
+// leaves a handler running, which reads the namespace and endpoint still).
+@(private)
+config_clone :: proc(config: Config, allocator: runtime.Allocator) -> Config {
+	c := config
+	c.endpoint = strings.clone(config.endpoint, allocator)
+	c.token = strings.clone(config.token, allocator)
+	c.namespace = strings.clone(config.namespace, allocator)
+	c.pool = strings.clone(config.pool, allocator)
+	c.region = strings.clone(config.region, allocator)
+	c.state_path = strings.clone(config.state_path, allocator)
+	return c
+}
+
+@(private)
+config_destroy :: proc(config: ^Config, allocator: runtime.Allocator) {
+	delete(config.endpoint, allocator)
+	delete(config.token, allocator)
+	delete(config.namespace, allocator)
+	delete(config.pool, allocator)
+	delete(config.region, allocator)
+	delete(config.state_path, allocator)
+	config^ = {}
+}
+
+// Once the session has ended, stops whatever of the actors still runs, and waits for it to end, before the envoy is
+// freed: their jobs and tasks are the runtime's, and would outlive serve. A drain that reached its deadline, with the
+// engine or without it, leaves actors not stopped: each is aborted (its background tasks are cancelled, and so is its
+// running job, whose waits end at once), and freed once none of its tasks runs. A handler that blocks its thread rather
+// than waiting through async is waited for ACTOR_TASKS_GRACE_MS: false if one still runs then, and nothing of the actors
+// is freed (serve leaves the envoy too).
+@(private)
+end_actors :: proc(envoy: ^Envoy) -> (ended: bool) {
+	async.mutex_lock(&envoy.mutex)
+	for _, instance in envoy.instances {
+		append(&envoy.retired, instance)
+	}
+	clear(&envoy.instances)
+	for instance in envoy.retired {
+		instance.phase = .Stopped
+		signal_abort(instance)
+	}
+	async.mutex_unlock(&envoy.mutex)
+	async.shield() // serve's task may be cancelled: this wait is not
+	started := mono_ms()
+	if run := envoy.run; run != nil {
+		// serve_on_thread gives up on the runtime only once this wait has had its grace, however late it began (serve's
+		// task held up after the session ended): it may well end in time.
+		sync.atomic_store(&run.give_up_at, started + ACTOR_TASKS_GRACE_MS + 500)
+	}
+	for {
+		running := sync.atomic_load(&envoy.actor_tasks)
+		if running == 0 {
+			break
+		}
+		if mono_ms() - started >= ACTOR_TASKS_GRACE_MS {
+			log.errorf("rivet: %d of the actors' tasks have not ended %d ms after they were stopped (a handler that blocks its thread): serve returns without them, leaving what they use", running, ACTOR_TASKS_GRACE_MS)
+			return false
+		}
+		async.mutex_lock(&envoy.mutex)
+		for instance in envoy.retired {
+			async.cancel(instance.job) // the one running now, which may have started since
+		}
+		async.mutex_unlock(&envoy.mutex)
+		async.sleep(5 * time.Millisecond)
+	}
+	async.mutex_lock(&envoy.mutex)
+	for instance in envoy.retired {
+		delete_key(&envoy.live, instance.serial)
+		free_instance(instance)
+	}
+	clear(&envoy.retired)
+	async.mutex_unlock(&envoy.mutex)
+	return true
 }
 
 // Connects to the engine and keeps the connection, reconnecting with a backoff, until the envoy has finished.
@@ -150,30 +382,36 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 keep_session :: proc(envoy: ^Envoy) -> Error {
 	attempt := 0
 	for !sync.atomic_load(&envoy.finished) {
-		if envoy.last_contact_ms > 0 && now_ms() - envoy.last_contact_ms > envoy.metadata.envoy_lost_threshold {
-			lose_instances(envoy)
-			delete(envoy.key)
-			envoy.key = new_envoy_key()
+		if sync.atomic_load(&envoy.draining) && drain_without_engine(envoy) {
+			break
 		}
-		conn, dial_err := websocket.dial(connect_url(envoy, context.temp_allocator), {protocols = connect_protocols(envoy, context.temp_allocator)})
+		lose_if_lost(envoy)
+		conn, dial_err := connect_engine(envoy)
+		if dial_err == .Cancelled {
+			continue // let go of by connect_engine: the drain has nothing left to wait for
+		}
 		if dial_err != nil {
 			log.warnf("rivet: connect failed: %v", dial_err)
-			backoff(&attempt, 0)
+			backoff(envoy, &attempt, 0)
 			continue
 		}
-		connected_at := now_ms()
+		connected_at := mono_ms()
 		retry_after := run_session(envoy, conn)
-		websocket.destroy(conn)
+		dial_close(conn)
+		// Lost first, if the session ended for that: the actors are aborted before what the connection's end has them do
+		// (a raw websocket's close) is queued, which they then do without their user's hooks.
+		lose_if_lost(envoy)
 		drop_session(envoy)
 		free_all(context.temp_allocator)
 		if envoy.terminal || sync.atomic_load(&envoy.finished) {
 			break
 		}
-		if now_ms() - connected_at > 60_000 {
+		if mono_ms() - connected_at > 60_000 {
 			attempt = 0
 		}
-		backoff(&attempt, retry_after)
+		backoff(envoy, &attempt, retry_after)
 	}
+	state_save(envoy) // as it ends: drained, nothing hosted
 	free_all(context.temp_allocator)
 	if envoy.terminal {
 		return .Failed
@@ -181,28 +419,160 @@ keep_session :: proc(envoy: ^Envoy) -> Error {
 	return nil
 }
 
-// A signal handler can only write to a pipe: a thread waits on it, and wakes the session for it, until told to stop.
+// How long one attempt to connect may take, as long as RivetKit's envoy gives one.
 @(private)
-watch_signals :: proc(envoy: ^Envoy) {
-	for !sync.atomic_load(&envoy.signals_stop) {
-		fds := [1]posix.pollfd{{fd = envoy.signals[0], events = {.IN}}}
-		if posix.poll(raw_data(fds[:]), 1, -1) < 0 && posix.errno() != .EINTR {
-			return
+CONNECT_TIMEOUT :: 30 * time.Second
+
+// Connects to the engine. The attempt is made on a thread of its own (Dial), which this one waits for as a drain allows:
+// told to stop meanwhile (a signal wakes it), the drain begins at once, and the attempt is waited for no longer than its
+// deadline, rather than for as long as it takes (up to CONNECT_TIMEOUT, against an engine that takes the connection and
+// never answers). Nor is it waited for past the moment the engine holds this envoy lost, so that its actors are stopped
+// then (keep_session).
+@(private)
+connect_engine :: proc(envoy: ^Envoy) -> (conn: ^websocket.Conn, err: websocket.Error) {
+	d := dial_start(envoy)
+	if d == nil {
+		return nil, .Connect_Failed
+	}
+	for {
+		if conn, err, ended := dial_take(d); ended {
+			return conn, err
 		}
-		drain_pipe(envoy.signals[0])
-		wake(envoy)
+		// When this thread stops waiting for the attempt: the drain's deadline, or the moment the engine holds this envoy
+		// lost (whose actors are stopped then); 0 for no sooner than it ends.
+		limit := contact_deadline(envoy)
+		now := mono_ms()
+		if sync.atomic_load(&envoy.draining) {
+			async.mutex_lock(&envoy.mutex)
+			drain_unreached_locked(envoy, now)
+			limit = min(limit, envoy.drain_deadline) if limit != 0 else envoy.drain_deadline
+			free_retired_locked(envoy)
+			hosting := len(envoy.instances) > 0 || len(envoy.retired) > 0
+			async.mutex_unlock(&envoy.mutex)
+			if !hosting {
+				// Nothing is left for the engine to stop: the drain ends at once (drain_without_engine).
+				dial_abandon(d)
+				return nil, .Cancelled
+			}
+		}
+		if limit != 0 && now >= limit {
+			dial_abandon(d)
+			return nil, .Timed_Out
+		}
+		// Woken as the attempt ends, by a signal, or by a job's message (which waits for the connection).
+		session_sleep(&envoy.waiter, int(limit - now) if limit != 0 else -1)
 	}
 }
 
+// One attempt to connect to the engine, on a thread of its own. It is the session's and the dialing thread's until both
+// have let go of it: once the session has (abandoned it), the dialing thread closes what it connected, and no longer
+// wakes the session, which may have ended. Everything in it is on the heap.
+//
+// An attempt abandoned (at the drain's deadline, or as the engine holds the envoy lost, after which the envoy takes a
+// new key) may still succeed later, under the key it was made with. What it connects is never used: the session holds
+// no reference to it, and the dialing thread closes it as soon as the handshake ends (dial_run), before a word of the
+// protocol is said on it (the session says the metadata first, and only on a connection it took): the engine sees a
+// connection under that key open and close before any message.
 @(private)
-stop_watching_signals :: proc(envoy: ^Envoy, watcher: ^thread.Thread) {
-	if watcher == nil {
+Dial :: struct {
+	url:       string,
+	protocols: []string,
+	waiter:    ^Session_Wait, // the session's, woken as the attempt ends
+	mutex:     sync.Mutex,
+	ended:     bool,
+	abandoned: bool,
+	conn:      ^websocket.Conn,
+	err:       websocket.Error,
+	refs:      int,
+}
+
+@(private)
+dial_start :: proc(envoy: ^Envoy) -> ^Dial {
+	heap := runtime.heap_allocator()
+	d := new(Dial, heap)
+	d.url = connect_url(envoy, heap)
+	protocols := connect_protocols(envoy, context.temp_allocator)
+	d.protocols = make([]string, len(protocols), heap)
+	for protocol, i in protocols {
+		d.protocols[i] = strings.clone(protocol, heap)
+	}
+	d.waiter = &envoy.waiter
+	d.refs = 2
+	// The thread frees itself, maybe after serve has returned: nothing of the caller's context (its allocator, its
+	// logger) is the thread's.
+	context = runtime.default_context()
+	if thread.create_and_start_with_poly_data(d, dial_run, context, self_cleanup = true) == nil {
+		d.refs = 1
+		dial_release(d)
+		return nil
+	}
+	return d
+}
+
+@(private)
+dial_run :: proc(d: ^Dial) {
+	context.allocator = runtime.heap_allocator()
+	async.timeout(CONNECT_TIMEOUT) // the whole attempt's, which dial's timeout is each step's
+	conn, err := websocket.dial(d.url, {protocols = d.protocols, timeout_ms = int(CONNECT_TIMEOUT / time.Millisecond)}) // nil on an error
+	async.thread_end()
+	sync.mutex_lock(&d.mutex)
+	d.conn, d.err, d.ended = conn, err, true
+	abandoned := d.abandoned
+	if !abandoned {
+		session_wake(d.waiter)
+	}
+	sync.mutex_unlock(&d.mutex)
+	if abandoned {
+		dial_close(conn)
+	}
+	dial_release(d)
+}
+
+// The attempt's connection, or why there is none, once it has ended; the session has let go of it then.
+@(private)
+dial_take :: proc(d: ^Dial) -> (conn: ^websocket.Conn, err: websocket.Error, ended: bool) {
+	sync.mutex_lock(&d.mutex)
+	conn, err, ended = d.conn, d.err, d.ended
+	sync.mutex_unlock(&d.mutex)
+	if ended {
+		dial_release(d)
+	}
+	return
+}
+
+// The session lets go of the attempt without waiting for it to end.
+@(private)
+dial_abandon :: proc(d: ^Dial) {
+	sync.mutex_lock(&d.mutex)
+	d.abandoned = true
+	conn := d.conn if d.ended else nil
+	sync.mutex_unlock(&d.mutex)
+	dial_close(conn)
+	dial_release(d)
+}
+
+@(private)
+dial_release :: proc(d: ^Dial) {
+	if sync.atomic_sub(&d.refs, 1) != 1 {
 		return
 	}
-	sync.atomic_store(&envoy.signals_stop, true)
-	byte_value := u8(1)
-	posix.write(envoy.signals[1], &byte_value, 1)
-	thread.destroy(watcher) // joins it
+	heap := runtime.heap_allocator()
+	delete(d.url, heap)
+	for protocol in d.protocols {
+		delete(protocol, heap)
+	}
+	delete(d.protocols, heap)
+	free(d, heap)
+}
+
+// Closes a connection a Dial made, which is on the heap.
+@(private)
+dial_close :: proc(conn: ^websocket.Conn) {
+	if conn == nil {
+		return
+	}
+	context.allocator = runtime.heap_allocator()
+	websocket.destroy(conn)
 }
 
 @(private)
@@ -226,8 +596,8 @@ Envoy :: struct {
 	config:          Config,
 	key:             string,
 	waiter:          Session_Wait, // the session's: the engine's socket, wakes, timers
-	signals:         [2]posix.FD, // a pipe, written to by the signal handler
-	signals_stop:    bool, // tells the thread watching the pipe to stop
+	signal_base:     int, // signals seen as it began to serve: one more has it drain (signals.odin)
+	run:             ^Serve_Run, // serve's, off a task; nil on one
 	runtime:         async.Runtime_Handle, // serve's: where the session thread starts the actors' jobs
 	session_done:    async.Sema, // posted by the session thread as it ends
 	result:          Error, // what the session thread ended with
@@ -236,6 +606,7 @@ Envoy :: struct {
 	instances:       map[string]^Instance,
 	live:            map[u64]^Instance,
 	retired:         [dynamic]^Instance,
+	actor_tasks:     int, // the actors' root tasks (mailboxes, background tasks) not ended: atomic, see end_actors
 	next_serial:     u64,
 	pending:         map[u32]^Pending,
 	next_request_id: u32,
@@ -244,13 +615,16 @@ Envoy :: struct {
 	streams:         map[Tunnel_Key]^Response_Stream,
 	metadata:        protocol.Protocol_Metadata,
 	has_metadata:    bool,
-	last_contact_ms: i64,
+	last_contact_ms: i64, // mono_ms of the engine's last Init or ping, on a connection it has said Init on; 0 for none under this key
+	initialized:     bool, // the engine has said Init on this connection
 	draining:        bool,
 	finished:        bool,
 	stopping_sent:   bool,
-	drain_deadline:  i64,
-	drain_sweep_at:  i64,
+	drain_deadline:  i64, // mono_ms, set as the drain begins (begin_drain_locked), on the session's thread
+	drain_sweep_at:  i64, // mono_ms
+	drain_unreachable_said: bool,
 	terminal:        bool,
+	state:           Envoy_State, // state.odin's
 }
 
 @(private)
@@ -457,27 +831,24 @@ Closure_Job :: struct {
 	call: Closure_Call,
 }
 
-@(private)
-active_envoy: ^Envoy
-
-@(private)
-on_terminate :: proc "c" (signal: posix.Signal) {
-	envoy := active_envoy
-	if envoy == nil {
-		return
-	}
-	sync.atomic_store(&envoy.draining, true)
-	byte_value := u8(1)
-	posix.write(envoy.signals[1], &byte_value, 1)
-}
-
+// The wall clock, in Unix milliseconds: for what is said in the engine's time (an alarm, a schedule) and for an actor's
+// own timers.
 @(private)
 now_ms :: proc() -> i64 {
 	return time.to_unix_nanoseconds(time.now()) / 1_000_000
 }
 
+// The envoy's own clock, in milliseconds since an arbitrary point, never 0: for how long since the engine was last heard
+// from, and how long until a drain's deadline or an attempt's end. Monotonic, as RivetKit's envoy times these (Instant),
+// so that the wall clock stepped (by NTP, or by hand) neither loses the actors nor ends a drain, nor keeps one going.
+@(private)
+mono_ms :: proc() -> i64 {
+	return i64(time.tick_diff({}, time.tick_now()) / time.Millisecond) + 1
+}
+
 @(private)
 new_envoy_key :: proc() -> string {
+	context.random_generator = crypto.random_generator() // whatever the caller's context has
 	return uuid.to_string_allocated(uuid.generate_v4(), runtime.heap_allocator())
 }
 
@@ -517,8 +888,10 @@ slice_of_strings :: proc(values: []string, allocator := context.allocator) -> []
 	return result
 }
 
+// Waits before the next attempt to connect: no longer than a drain has left, nor past the moment the engine holds this
+// envoy lost, and, told to stop meanwhile, no longer.
 @(private)
-backoff :: proc(attempt: ^int, retry_after_ms: int) {
+backoff :: proc(envoy: ^Envoy, attempt: ^int, retry_after_ms: int) {
 	delay: int
 	if retry_after_ms > 0 {
 		hint := clamp(retry_after_ms, 100, 5_000)
@@ -527,12 +900,87 @@ backoff :: proc(attempt: ^int, retry_after_ms: int) {
 		delay = rand.int_max(min(1_000 << uint(min(attempt^, 3)), 4_000) + 1)
 	}
 	attempt^ += 1
-	async.sleep(time.Duration(delay) * time.Millisecond)
+	until := mono_ms() + i64(delay)
+	draining := sync.atomic_load(&envoy.draining)
+	if draining {
+		until = min(until, envoy.drain_deadline + 1) // set as the drain began, on this thread
+	}
+	if lost_at := contact_deadline(envoy); lost_at != 0 {
+		until = min(until, lost_at) // its actors are stopped then
+	}
+	for {
+		left := until - mono_ms()
+		if left <= 0 || !session_sleep(&envoy.waiter, int(left)) {
+			return
+		}
+		// Woken: by a job's message, which waits for the connection, or by a signal, which the drain looks at at once.
+		if !draining && sync.atomic_load(&envoy.draining) {
+			return
+		}
+	}
+}
+
+// Draining while the engine is out of reach: it is what stops the actors, so the envoy waits for it until the drain's
+// deadline (the drain period and the stop threshold from when it was told to stop), trying to connect meanwhile, each
+// attempt waited for no longer than that, and then ends without it (at once if it hosts nothing). The actors it still
+// hosts are aborted, and stay in the state file, if there is one, for the next process to report stopped. True once it
+// ends. Called on the session's thread, between connections.
+@(private)
+drain_without_engine :: proc(envoy: ^Envoy) -> bool {
+	now := mono_ms()
+	async.mutex_lock(&envoy.mutex)
+	defer async.mutex_unlock(&envoy.mutex)
+	free_retired_locked(envoy) // those lost, say, once their tasks have ended
+	if len(envoy.instances) == 0 && len(envoy.retired) == 0 {
+		sync.atomic_store(&envoy.finished, true)
+		return true
+	}
+	drain_unreached_locked(envoy, now)
+	if now <= envoy.drain_deadline {
+		return false
+	}
+	log.warnf(
+		"rivet: the engine was out of reach for the whole drain: ending with %d actors not stopped (%d running, %d stopping, whose stop the engine has not acknowledged or whose tasks have not ended)",
+		len(envoy.instances) + len(envoy.retired),
+		len(envoy.instances),
+		len(envoy.retired),
+	)
+	for _, instance in envoy.instances {
+		instance.phase = .Stopped
+		signal_abort(instance)
+	}
+	sync.atomic_store(&envoy.finished, true)
+	return true
+}
+
+// Begins the drain, or goes on with it, without the engine, and says so once.
+@(private)
+drain_unreached_locked :: proc(envoy: ^Envoy, now: i64) {
+	begin_drain_locked(envoy, now)
+	if !envoy.drain_unreachable_said {
+		envoy.drain_unreachable_said = true
+		log.infof("rivet: draining with the engine out of reach: waiting up to %d ms for it", max(envoy.drain_deadline - now, 0))
+	}
+}
+
+// When the engine holds this envoy lost, as RivetKit's envoy judges it: its lost threshold after the last it heard from
+// the engine (an Init, or a ping on a connection it has said Init on), whether connected then or not. The engine pings
+// every 3 s (every half threshold, if that is shorter), and closes a connection it has had no pong on for its ping
+// timeout, but a connection that goes silent without closing (a network that drops everything, a peer gone) is noticed
+// only by this. 0 before the engine has been heard from under this key.
+@(private)
+contact_deadline :: proc(envoy: ^Envoy) -> i64 {
+	if envoy.last_contact_ms == 0 {
+		return 0
+	}
+	// A millisecond more: the contact's time is rounded down to its millisecond, and the deadline is not to come before the
+	// whole threshold has passed since it.
+	return envoy.last_contact_ms + max(envoy.metadata.envoy_lost_threshold, 1) + 1
 }
 
 @(private)
 run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: int) {
-	if !write_message(conn, metadata_message(envoy)) {
+	if !write_message(envoy, conn, metadata_message(envoy)) {
 		return 0
 	}
 	frame_arena: virtual.Arena
@@ -545,18 +993,27 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 		return 0
 	}
 	defer session_wait_detach(&envoy.waiter)
+	envoy.initialized = false
+	connected_at := mono_ms()
+	init_by := connected_at + i64(CONNECT_TIMEOUT / time.Millisecond)
 	timeout_ms := 0
 	for {
-		switch session_wait(&envoy.waiter, timeout_ms) {
-		case .Readable:
+		wait := session_wait(&envoy.waiter, timeout_ms)
+		if wait == .Failed {
+			log.warn("rivet: connection lost")
+			return 0
+		}
+		// What has come is read before the engine's silence is judged: a ping that came in time, but that this thread
+		// was too late to read (held up by a write, or not scheduled), is the engine's word all the same. Past a deadline,
+		// the socket is read even if the wait ended otherwise (reading what is not there costs nothing: it never waits).
+		now := mono_ms()
+		lost_by := contact_deadline(envoy)
+		late := (lost_by != 0 && now >= lost_by) || (!envoy.initialized && now >= init_by)
+		if wait == .Readable || late {
 			if websocket.fill(conn) != nil {
 				log.warn("rivet: connection lost")
 				return 0
 			}
-		case .Failed:
-			log.warn("rivet: connection lost")
-			return 0
-		case .Woken, .Timed_Out:
 		}
 		for {
 			message, found, err := websocket.next(conn)
@@ -570,23 +1027,41 @@ run_session :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> (retry_after_ms: in
 			#partial switch message.opcode {
 			case .Binary:
 				virtual.arena_free_all(&frame_arena)
-				handle_frame(envoy, conn, message.data, virtual.arena_allocator(&frame_arena))
+				if !handle_frame(envoy, conn, message.data, virtual.arena_allocator(&frame_arena)) {
+					log.warn("rivet: connection lost")
+					return 0
+				}
 			case .Close:
 				code, reason := websocket.close_code(message)
 				log.warnf("rivet: engine closed connection %d %s", code, reason)
 				return close_retry_after(envoy, reason)
 			}
 		}
+		if lost_at := contact_deadline(envoy); lost_at != 0 && now >= lost_at {
+			log.warnf("rivet: heard nothing from the engine for %d ms on a connection still open: leaving it", now - envoy.last_contact_ms)
+			return 0
+		}
+		if !envoy.initialized && now >= init_by {
+			log.warn("rivet: the engine took the connection but never said Init: leaving it")
+			return 0
+		}
 		next_ms := run_timers(envoy)
+		state_save(envoy)
 		if !flush_outbox(envoy, conn) {
 			return 0
 		}
 		free_all(context.temp_allocator)
 		if sync.atomic_load(&envoy.finished) {
-			websocket.write(conn, .Close, {0x03, 0xE8})
+			websocket.write(conn, .Close, {0x03, 0xE8}, write_timeout_ms(envoy))
 			return 0
 		}
-		timeout_ms = int(clamp(next_ms - now_ms(), 0, MAX_POLL_MS))
+		if lost_at := contact_deadline(envoy); lost_at != 0 {
+			next_ms = min(next_ms, lost_at)
+		}
+		if !envoy.initialized {
+			next_ms = min(next_ms, init_by)
+		}
+		timeout_ms = int(clamp(next_ms - mono_ms(), 0, MAX_POLL_MS))
 	}
 }
 
@@ -608,20 +1083,30 @@ close_retry_after :: proc(envoy: ^Envoy, reason: string) -> int {
 }
 
 @(private)
-drain_pipe :: proc(fd: posix.FD) {
-	buffer: [64]byte
-	for posix.read(fd, raw_data(buffer[:]), len(buffer)) > 0 {
-	}
-}
-
-@(private)
-write_message :: proc(conn: ^websocket.Conn, message: protocol.To_Rivet) -> bool {
+write_message :: proc(envoy: ^Envoy, conn: ^websocket.Conn, message: protocol.To_Rivet) -> bool {
 	frame, err := bare.marshal(message, context.temp_allocator)
 	if err != nil {
 		log.errorf("rivet: encode failed: %v", err)
 		return true
 	}
-	return websocket.write(conn, .Binary, frame) == nil
+	return websocket.write(conn, .Binary, frame, write_timeout_ms(envoy)) == nil
+}
+
+// How long a write to the engine may wait for the socket to take it: 30 s at most, as long as websocket.write gives one,
+// and no longer than the engine is still held to be there (its lost threshold since it was last heard from), nor past
+// the drain's deadline. Against a peer that takes nothing more (a network that drops everything), a write holds up
+// neither the judgment of the engine's silence nor the drain's end.
+@(private)
+write_timeout_ms :: proc(envoy: ^Envoy) -> int {
+	now := mono_ms()
+	until := now + 30_000
+	if lost_at := contact_deadline(envoy); lost_at != 0 {
+		until = min(until, lost_at)
+	}
+	if sync.atomic_load(&envoy.draining) && envoy.drain_deadline != 0 {
+		until = min(until, envoy.drain_deadline) // set as the drain began, on this thread
+	}
+	return int(max(until - now, 0))
 }
 
 @(private)
@@ -657,7 +1142,7 @@ flush_outbox :: proc(envoy: ^Envoy, conn: ^websocket.Conn) -> bool {
 	async.mutex_unlock(&envoy.mutex)
 	defer delete(frames)
 	for frame, index in frames {
-		if websocket.write(conn, .Binary, frame) != nil {
+		if websocket.write(conn, .Binary, frame, write_timeout_ms(envoy)) != nil {
 			for remaining in frames[index:] {
 				delete(remaining, runtime.heap_allocator())
 			}
@@ -700,6 +1185,7 @@ drop_session :: proc(envoy: ^Envoy) {
 		async.sema_post(&pending.done)
 	}
 	clear(&envoy.pending)
+	state_session_lost_locked(envoy)
 	for frame in envoy.outbox {
 		delete(frame, runtime.heap_allocator())
 	}
@@ -729,10 +1215,37 @@ drop_session :: proc(envoy: ^Envoy) {
 	clear(&envoy.sockets)
 }
 
+// If the engine holds this envoy lost, and has given its actors to others or will, they stop here, and the envoy comes
+// back under a new key, as one the engine has not seen.
+@(private)
+lose_if_lost :: proc(envoy: ^Envoy) {
+	lost_at := contact_deadline(envoy)
+	if lost_at == 0 || mono_ms() < lost_at {
+		return
+	}
+	lose_instances(envoy)
+	async.mutex_lock(&envoy.mutex)
+	take_new_key_locked(envoy)
+	async.mutex_unlock(&envoy.mutex)
+}
+
+// The envoy comes back as one the engine has not seen: the next connection is under a new key. Called with the envoy's
+// mutex held, between connections.
+@(private)
+take_new_key_locked :: proc(envoy: ^Envoy) {
+	delete(envoy.key, runtime.heap_allocator())
+	envoy.key = new_envoy_key()
+	state_new_key_locked(envoy)
+	envoy.last_contact_ms = 0
+}
+
+// The engine holds this envoy lost: it has heard nothing from it for its lost threshold, and gives its actors to others.
+// They stop here at once, so that no actor runs in two places.
 @(private)
 lose_instances :: proc(envoy: ^Envoy) {
 	async.mutex_lock(&envoy.mutex)
 	defer async.mutex_unlock(&envoy.mutex)
+	log.warnf("rivet: the engine holds this envoy lost (nothing heard from it for %d ms, its lost threshold): stopping its %d actors", envoy.metadata.envoy_lost_threshold, len(envoy.instances))
 	for _, instance in envoy.instances {
 		instance.phase = .Stopped
 		signal_abort(instance)
@@ -753,31 +1266,38 @@ clear_unacked :: proc(instance: ^Instance) {
 	clear(&instance.unacked)
 }
 
+// false if an answer to the engine (a pong, an ack) could not be written: the connection is to be left, as a write that
+// failed may have sent part of its frame, and whatever were written after it would be read as the rest.
 @(private)
-handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocator: runtime.Allocator) {
+handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocator: runtime.Allocator) -> (written: bool) {
 	context.allocator = allocator
 	message: protocol.To_Envoy
 	if err := bare.unmarshal(data, &message, allocator); err != nil {
 		log.errorf("rivet: decode failed: %v", err)
-		return
+		return true
 	}
 	switch value in message {
 	case protocol.To_Envoy_Ping:
-		envoy.last_contact_ms = now_ms()
-		write_message(conn, protocol.To_Rivet_Pong{ts = value.ts})
+		if envoy.initialized {
+			// A ping before Init is answered, but is not taken for the engine's word, as RivetKit's envoy does not.
+			envoy.last_contact_ms = mono_ms()
+		}
+		return write_message(envoy, conn, protocol.To_Rivet_Pong{ts = value.ts})
 	case protocol.To_Envoy_Init:
 		async.mutex_lock(&envoy.mutex)
 		envoy.metadata = value.metadata
 		envoy.has_metadata = true
+		state_report_orphans_locked(envoy)
 		async.mutex_unlock(&envoy.mutex)
-		envoy.last_contact_ms = now_ms()
+		envoy.initialized = true
+		envoy.last_contact_ms = mono_ms()
 		log.infof("rivet: connected to %s as %s", envoy.config.endpoint, envoy.key)
 		resend_unacked(envoy)
 	case protocol.To_Envoy_Commands:
 		for command in value {
 			handle_command(envoy, command)
 		}
-		ack_commands(conn, value)
+		return ack_commands(envoy, conn, value)
 	case protocol.To_Envoy_Ack_Events:
 		acknowledge(envoy, value.last_event_checkpoints)
 	case protocol.To_Envoy_Kv_Response:
@@ -800,6 +1320,7 @@ handle_frame :: proc(envoy: ^Envoy, conn: ^websocket.Conn, data: []byte, allocat
 	// One connection per node, so there is no engine to choose between: RivetKit's
 	// single-connection transport ignores the pre-connect the same way.
 	}
+	return true
 }
 
 @(private)
@@ -821,6 +1342,7 @@ acknowledge :: proc(envoy: ^Envoy, checkpoints: []protocol.Actor_Checkpoint) {
 	async.mutex_lock(&envoy.mutex)
 	defer async.mutex_unlock(&envoy.mutex)
 	for checkpoint in checkpoints {
+		state_acknowledged_locked(envoy, checkpoint)
 		for _, instance in envoy.live {
 			if instance.ctx.actor_id != checkpoint.actor_id || instance.ctx.generation != checkpoint.generation {
 				continue
@@ -858,6 +1380,11 @@ round_trip :: proc(envoy: ^Envoy, message: ^protocol.To_Rivet, request_id: ^u32)
 	pending := new(Pending, heap)
 	defer free(pending, heap)
 	async.mutex_lock(&envoy.mutex)
+	if sync.atomic_load(&envoy.finished) {
+		// The session has ended, or is ending: nothing would answer.
+		async.mutex_unlock(&envoy.mutex)
+		return {}, .Disconnected
+	}
 	id := envoy.next_request_id
 	envoy.next_request_id += 1
 	envoy.pending[id] = pending
@@ -906,9 +1433,9 @@ find_instance :: proc(envoy: ^Envoy, actor_id: string, generation: Maybe(u32)) -
 // as RivetKit's envoy does. The engine stops replaying acked commands on reconnect, and a 3.1.2
 // engine waits for a start's ack before it delivers a stop for that generation.
 @(private)
-ack_commands :: proc(conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) {
+ack_commands :: proc(envoy: ^Envoy, conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands) -> (written: bool) {
 	if len(commands) == 0 {
-		return
+		return true
 	}
 	highest := make([dynamic]protocol.Actor_Checkpoint, 0, len(commands), context.temp_allocator)
 	outer: for command in commands {
@@ -921,7 +1448,7 @@ ack_commands :: proc(conn: ^websocket.Conn, commands: protocol.To_Envoy_Commands
 		}
 		append(&highest, checkpoint)
 	}
-	write_message(conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
+	return write_message(envoy, conn, protocol.To_Rivet_Ack_Commands{last_command_checkpoints = highest[:]})
 }
 
 @(private)
@@ -937,6 +1464,12 @@ handle_command :: proc(envoy: ^Envoy, command: protocol.Command_Wrapper) {
 		}
 		async.mutex_lock(&envoy.mutex)
 		defer async.mutex_unlock(&envoy.mutex)
+		if state_below_floor_locked(envoy, checkpoint.actor_id, checkpoint.generation) {
+			// A start replayed for a generation this envoy reported stopped (the process before this one hosted it), or
+			// an older one: that generation has ended, and the engine knows it. As RivetKit's envoy drops it.
+			log.infof("rivet: dropped a start of actor %s generation %d, reported stopped", checkpoint.actor_id, checkpoint.generation)
+			return
+		}
 		if existing, exists := envoy.instances[checkpoint.actor_id]; exists {
 			if existing.ctx.generation >= checkpoint.generation {
 				return
@@ -1107,7 +1640,13 @@ push_job :: proc(instance: ^Instance, job: Job) {
 	sync.atomic_store(&instance.last_active_ms, now_ms())
 	if submit {
 		// The mailbox's own task, of the runtime: not of whatever pushed the job, whose deadline must not end it.
-		async.detach(async.go_root(run_mailbox, instance))
+		sync.atomic_add(&instance.envoy.actor_tasks, 1)
+		mailbox := async.go_root(run_mailbox, instance)
+		if mailbox == {} {
+			sync.atomic_sub(&instance.envoy.actor_tasks, 1)
+			log.errorf("rivet: %s %s: no runtime to run its jobs on", instance.ctx.name, instance.ctx.actor_id)
+		}
+		async.detach(mailbox)
 	}
 }
 
@@ -1152,6 +1691,7 @@ run_mailbox :: proc(instance: ^Instance) {
 		sync.atomic_store(&instance.last_active_ms, now_ms())
 	}
 	wake(envoy)
+	sync.atomic_sub(&envoy.actor_tasks, 1) // the last it does: the envoy may be freed once none is left
 }
 
 @(private)
@@ -1201,36 +1741,49 @@ request_sleep_locked :: proc(instance: ^Instance) {
 @(private)
 DRAIN_SWEEP_GRACE_MS :: 5_000
 
+// Begins the drain, once, whether the engine is reached or not: a stopping node waits for the engine to stop its actors
+// over the advertised drain period (protocol v10), so a rolling deploy does not wake them all elsewhere at once.
+// Shortly after the period, a sweep asks any actor the engine has not stopped to sleep, and the drain ends once each has
+// had the stop threshold after the period. Without metadata nothing drives the drain, so the sweep runs at once. Both
+// times are kept across reconnects, as RivetKit's envoy keeps them. Called with the envoy's mutex held.
 @(private)
-run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
+begin_drain_locked :: proc(envoy: ^Envoy, now_mono: i64) {
+	if envoy.drain_deadline != 0 {
+		return
+	}
+	stop_threshold := max(envoy.metadata.actor_stop_threshold, 1)
+	period, sweep_grace: i64
+	if envoy.has_metadata {
+		period = max(envoy.metadata.envoy_drain_period, 0)
+		sweep_grace = min(DRAIN_SWEEP_GRACE_MS, stop_threshold / 2)
+	}
+	envoy.drain_sweep_at = now_mono + period + sweep_grace
+	envoy.drain_deadline = now_mono + period + stop_threshold
+	log.infof("rivet: draining (engine drain period %d ms)", period)
+}
+
+// Runs what is due, and says when to look again: on mono_ms. The actors' timers are on the wall clock (now_ms), the
+// drain's on the envoy's own (mono_ms).
+@(private)
+run_timers :: proc(envoy: ^Envoy) -> (next_mono_ms: i64) {
 	now := now_ms()
-	next_ms = now + MAX_POLL_MS
+	mono := mono_ms()
+	next_ms := now + MAX_POLL_MS
 	draining := sync.atomic_load(&envoy.draining)
 	async.mutex_lock(&envoy.mutex)
 	defer async.mutex_unlock(&envoy.mutex)
+	next_mono_ms = mono + MAX_POLL_MS
 
-	// A stopping node waits for the engine to stop its actors over the advertised drain period
-	// (protocol v10), so a rolling deploy does not wake them all elsewhere at once. Shortly after
-	// the period, a sweep asks any actor the engine has not stopped to sleep. Without metadata
-	// nothing drives the drain, so the sweep runs at once.
-	if draining && !envoy.stopping_sent {
-		envoy.stopping_sent = true
-		if envoy.drain_deadline == 0 {
-			stop_threshold := max(envoy.metadata.actor_stop_threshold, 1)
-			period, sweep_grace: i64
-			if envoy.has_metadata {
-				period = max(envoy.metadata.envoy_drain_period, 0)
-				sweep_grace = min(DRAIN_SWEEP_GRACE_MS, stop_threshold / 2)
-			}
-			envoy.drain_sweep_at = now + period + sweep_grace
-			envoy.drain_deadline = now + period + stop_threshold
-			log.infof("rivet: draining (engine drain period %d ms)", period)
+	if draining {
+		begin_drain_locked(envoy, mono)
+		if !envoy.stopping_sent {
+			envoy.stopping_sent = true
+			enqueue_locked(envoy, protocol.To_Rivet_Stopping{})
 		}
-		enqueue_locked(envoy, protocol.To_Rivet_Stopping{})
 	}
-	sweeping := draining && now >= envoy.drain_sweep_at
+	sweeping := draining && mono >= envoy.drain_sweep_at
 	if draining && !sweeping {
-		next_ms = min(next_ms, envoy.drain_sweep_at)
+		next_mono_ms = min(next_mono_ms, envoy.drain_sweep_at)
 	}
 
 	for _, instance in envoy.instances {
@@ -1298,6 +1851,26 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 		}
 	}
 
+	free_retired_locked(envoy)
+
+	if draining && len(envoy.instances) == 0 && len(envoy.retired) == 0 {
+		sync.atomic_store(&envoy.finished, true)
+	} else if draining && mono > envoy.drain_deadline {
+		log.warnf(
+			"rivet: the drain reached its deadline: ending with %d actors not stopped (%d running, %d stopping, whose stop the engine has not acknowledged or whose tasks have not ended)",
+			len(envoy.instances) + len(envoy.retired),
+			len(envoy.instances),
+			len(envoy.retired),
+		)
+		sync.atomic_store(&envoy.finished, true)
+	}
+	return min(next_mono_ms, mono + (next_ms - now))
+}
+
+// Frees the stopped instances nothing is left of: no task, no job, and no event the engine has not acknowledged (their
+// stop's, which it needs, unless they were lost). Called with the envoy's mutex held.
+@(private)
+free_retired_locked :: proc(envoy: ^Envoy) {
 	kept := 0
 	for instance in envoy.retired {
 		if instance.tasks == 0 && len(instance.unacked) == 0 && is_idle(instance) {
@@ -1309,11 +1882,6 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 		}
 	}
 	resize(&envoy.retired, kept)
-
-	if draining && ((len(envoy.instances) == 0 && len(envoy.retired) == 0) || now > envoy.drain_deadline) {
-		sync.atomic_store(&envoy.finished, true)
-	}
-	return next_ms
 }
 
 @(private)

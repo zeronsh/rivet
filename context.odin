@@ -270,6 +270,7 @@ Task_Start :: struct {
 start_task_thread :: proc(instance: ^Instance, kind: Task_Kind, invoke: proc(task: ^Task, closure: rawptr), closure: rawptr) {
 	start := new_clone(Task_Start{instance = instance, kind = kind, invoke = invoke, closure = closure}, runtime.heap_allocator())
 	start_background(start, proc(start: ^Task_Start) {
+		envoy := start.instance.envoy
 		task := Task {
 			ctx  = start.instance.ctx,
 			ref  = {envoy = start.instance.envoy, serial = start.instance.serial},
@@ -280,16 +281,20 @@ start_task_thread :: proc(instance: ^Instance, kind: Task_Kind, invoke: proc(tas
 		end_background(start)
 		end_task(start.instance, start.kind)
 		free(start, runtime.heap_allocator())
+		sync.atomic_sub(&envoy.actor_tasks, 1) // the last it does (see start_background)
 	})
 }
 
 // Starts an actor's background task (one it spawned, or its run handler) as a task of the runtime, not of whatever
 // started it: an action's deadline must not end it. It is registered under the envoy's lock before it can end, so
-// that an abort finds every one to cancel; started after an abort, it is cancelled at once.
+// that an abort finds every one to cancel; started after an abort, it is cancelled at once. It is counted among the
+// actors' tasks (envoy.actor_tasks) until the last thing `body` does, which is to count it out, so that serve frees
+// nothing it still uses (end_actors).
 @(private)
 start_background :: proc(start: ^Task_Start, body: proc(start: ^Task_Start)) {
 	instance := start.instance
 	envoy := instance.envoy
+	sync.atomic_add(&envoy.actor_tasks, 1)
 	async.mutex_lock(&envoy.mutex)
 	instance.next_background += 1
 	start.id = instance.next_background
@@ -348,6 +353,7 @@ start_run_handler :: proc(instance: ^Instance) {
 		async.mutex_unlock(&envoy.mutex)
 		wake(envoy)
 		free(start, runtime.heap_allocator())
+		sync.atomic_sub(&envoy.actor_tasks, 1) // the last it does (see start_background)
 	})
 }
 

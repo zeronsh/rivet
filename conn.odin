@@ -24,6 +24,11 @@ Conn_Kind :: enum {
 	Inspector,
 }
 
+// A connection to an actor: an actor client's, a raw WebSocket, an HTTP request's. A ^Conn handed to a hook or handler
+// is good until the connection closes: it is freed once on_disconnect has returned for it, in the actor's next job at the
+// latest, and its `id` with it. Code that runs later (a timer, a scheduled action, a background task, another
+// connection's handler) keeps a copy of the id instead, and looks the connection up with conn_by_id, which finds none
+// once it has closed.
 Conn :: struct {
 	id:            string,
 	kind:          Conn_Kind,
@@ -90,6 +95,16 @@ disconnect :: proc(conn: ^Conn, reason := "") {
 	delete_key(&envoy.sockets, conn.key)
 	async.mutex_unlock(&envoy.mutex)
 	wake(envoy)
+}
+
+// The actor's open connection with this id, or nil once it has closed (see Conn).
+conn_by_id :: proc(ctx: ^Context, id: string) -> ^Conn {
+	for conn in ctx.instance.conns {
+		if conn.id == id && conn.connected && !conn.closed && conn.kind != .Inspector {
+			return conn
+		}
+	}
+	return nil
 }
 
 conns :: proc(ctx: ^Context, allocator := context.allocator) -> []^Conn {
@@ -555,6 +570,12 @@ run_socket_close :: proc(instance: ^Instance, job: Socket_Close_Job) {
 	defer delete(job.reason, runtime.heap_allocator())
 	conn := find_conn(instance, job.key)
 	if conn == nil {
+		return
+	}
+	if sync.atomic_load(&instance.abort) || phase_of(instance) == .Stopped {
+		// The actor is aborted, or lost (the engine has given it to another envoy): none of its user's code runs any
+		// more, and the connection is let go of without its hooks, as the instance is freed.
+		conn.closed = true
 		return
 	}
 	ctx := instance.ctx
