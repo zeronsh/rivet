@@ -1594,7 +1594,6 @@ run_timers :: proc(envoy: ^Envoy) -> (next_ms: i64) {
 	if draining && !sweeping {
 		next_ms = min(next_ms, envoy.drain_sweep_at)
 	}
-	next_ms = state_expire_orphans_locked(envoy, now, next_ms)
 
 	for _, instance in envoy.instances {
 		if instance.phase == .Stopped {

@@ -866,15 +866,16 @@ crash_takeover_scenario :: proc(client: rivet.Client) {
 	_, _ = os.process_wait(first)
 	second, second_started := host(env[:], outputs[1])
 	check("a second host process starts with the same state file", second_started)
-	// The takeover itself: the next process reports the generation the killed one hosted stopped, the engine
-	// acknowledges the report, and the actor answers from the next process at once after. A report lost or not taken
-	// leaves the actor to the engine's own timeouts (6 s and more), and fails here.
-	took_report, reported := said(outputs[1], "rivet: the engine took the report that actor", 5 * time.Second)
-	fmt.printfln("     the next process's report of the killed one's actor was taken %v after it started", took_report)
-	check("the next process reports the killed host's actor stopped, and the engine takes the report, within 5 s", reported, took_report)
-	after, took, back := answered(handle, 1 * time.Second if reported else 60 * time.Second)
+	// The next process reports the generation the killed one hosted stopped, and the engine acknowledges the report.
+	// The engine acknowledges every report it reads, applied or not, so that says only that the report arrived. The
+	// takeover itself is the actor answering from the next process at once after: a report lost, or one that arrived
+	// and was not applied, leaves the actor to the engine's own timeouts (6 s and more), and fails there.
+	acked_in, acked := said(outputs[1], "rivet: the engine acknowledged the report that actor", 5 * time.Second)
+	fmt.printfln("     the engine acknowledged the next process's report of the killed one's actor %v after it started", acked_in)
+	check("the next process reports the killed host's actor stopped, and the engine acknowledges the report (it arrived), within 5 s", acked, acked_in)
+	after, took, back := answered(handle, 1 * time.Second if acked else 60 * time.Second)
 	fmt.printfln("     the actor answered from the next process %v after that", took)
-	check("the killed host's actor answers from the next process within 1 s of that", back && reported && took < time.Second, took)
+	check("the takeover: the engine applied the report, and the killed host's actor answers from the next process within 1 s of its acknowledgement", back && acked && took < time.Second, took)
 	check("it was started again there, and kept what it had", after.creates == 1 && after.wakes == 2 && after.label == "kept", after)
 	again, again_err := rivet.call(handle, sql_probe, {id = 2, label = "after the kill", score = 1})
 	check("its SQLite has what the first host wrote", again_err == nil && again.rows == 2 && again.total == 3.5, again)

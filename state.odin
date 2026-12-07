@@ -23,12 +23,14 @@ since the envoy may come back with them. An envoy under a new key never does: Ri
 every time it starts, as this one does without a state file, so its actors are given to another envoy only once that
 threshold has passed, and every request for them waits until then. With a state file, the envoy keeps its key from one
 process to the next, with the actors it hosts, by generation. Once the engine has said Init to the next process, under
-that key, the envoy reports each generation the last one hosted stopped. The engine ends each of those epochs at once
-(it applies an envoy's report to the epoch it names only, and while it expects one), acknowledges the report, and starts
-the actor again as the next request for it comes, here or on another envoy. Until the engine has acknowledged a report it
-is kept, in the file too, and made again on every connection; one the engine has no use for (an epoch already ended, an
-actor since destroyed) it never acknowledges, and one a connection has not had acknowledged in ORPHAN_ACK_WAIT_MS is let
-go. A start the engine replays for a generation reported stopped, or an older one, is dropped: that generation has ended.
+that key, the envoy reports each generation the last one hosted stopped. The engine ends each of those epochs at once,
+if it is still the actor's (it applies an envoy's report to the epoch it names only, and while it expects one), and
+starts the actor again as the next request for it comes, here or on another envoy. It acknowledges every report it
+reads, applied or not (an epoch already ended, an actor since destroyed or never known): an acknowledgement says only
+that the report arrived, which is all the envoy waits for. Until then the report is kept, in the file too, and made
+again on the next connection; a report made on ORPHAN_LOST_CONNECTIONS connections that each ended before it was
+acknowledged (the engine ends a connection over a report it cannot read) is let go of. A start the engine replays for a
+generation reported stopped, or an older one, is dropped: that generation has ended.
 
 The file is for one host and the processes on it, one at a time: it is on local disk and never copied. Two processes
 under one key would each be taken for the other. So a process holds `<file>.lock` locked (flock) while it runs, and a
@@ -69,11 +71,6 @@ LOCK_NB :: 4
 
 @(private)
 STATE_HEADER :: "rivet envoy state 1"
-
-// How long a connection waits for the engine to acknowledge the report of an orphan's stop before letting it go: the
-// engine acknowledges a report it applies as it applies it (within milliseconds), and never one it has no use for.
-@(private)
-ORPHAN_ACK_WAIT_MS :: 10_000
 
 // How long after a write that failed the file is written again, if nothing it says has changed.
 @(private = "file")
@@ -124,13 +121,13 @@ STATE_UNSEEN :: State_Seen{orphans = -1}
 Orphan :: struct {
 	actor_id:       string,
 	generation:     u32,
-	reported_at_ms: i64, // on this connection, not yet acknowledged; 0 before
+	reported:       bool, // on this connection, and not yet acknowledged
 	unacknowledged: int, // connections that ended with the report made on them and not acknowledged
 }
 
 // How many connections may end with an orphan's report made on them and not acknowledged before it is let go of. The
-// engine acknowledges a report within milliseconds; one it refuses instead ends the connection (an id it cannot read,
-// say), and would on every connection, for ever, were the report made again on each.
+// engine acknowledges every report it reads, within milliseconds; one it cannot read instead ends the connection (an id
+// it cannot parse, say), and would on every connection, for ever, were the report made again on each.
 @(private)
 ORPHAN_LOST_CONNECTIONS :: 3
 
@@ -474,10 +471,9 @@ state_report_orphans_locked :: proc(envoy: ^Envoy) {
 	if len(state.orphans) == 0 {
 		return
 	}
-	now := now_ms()
 	events := make([]protocol.Event_Wrapper, len(state.orphans), context.temp_allocator)
 	for &orphan, i in state.orphans {
-		orphan.reported_at_ms = now
+		orphan.reported = true
 		events[i] = {
 			checkpoint = {actor_id = orphan.actor_id, generation = orphan.generation, index = 0},
 			inner = protocol.Event_Actor_State_Update{state = protocol.Actor_State_Stopped{code = .Ok}},
@@ -487,14 +483,15 @@ state_report_orphans_locked :: proc(envoy: ^Envoy) {
 	log.infof("rivet: reported %d actors the process before this one hosted stopped", len(state.orphans))
 }
 
-// The engine has acknowledged events up to a checkpoint: an orphan's stop among them is let go. Called with the envoy's
-// mutex held.
+// The engine has acknowledged events up to a checkpoint: an orphan's stop among them has arrived, and is let go. The
+// engine acknowledges a report whether or not it applied it, so this says nothing of whether the actor's epoch ended
+// here. Called with the envoy's mutex held.
 @(private)
 state_acknowledged_locked :: proc(envoy: ^Envoy, checkpoint: protocol.Actor_Checkpoint) {
 	state := &envoy.state
 	#reverse for orphan, i in state.orphans {
-		if orphan.reported_at_ms > 0 && orphan.actor_id == checkpoint.actor_id && orphan.generation == checkpoint.generation {
-			log.infof("rivet: the engine took the report that actor %s generation %d stopped", orphan.actor_id, orphan.generation)
+		if orphan.reported && orphan.actor_id == checkpoint.actor_id && orphan.generation == checkpoint.generation {
+			log.infof("rivet: the engine acknowledged the report that actor %s generation %d stopped", orphan.actor_id, orphan.generation)
 			delete(orphan.actor_id, runtime.heap_allocator())
 			ordered_remove(&state.orphans, i)
 		}
@@ -509,10 +506,10 @@ state_session_lost_locked :: proc(envoy: ^Envoy) {
 	state := &envoy.state
 	for i := len(state.orphans) - 1; i >= 0; i -= 1 {
 		orphan := &state.orphans[i]
-		if orphan.reported_at_ms == 0 {
+		if !orphan.reported {
 			continue
 		}
-		orphan.reported_at_ms = 0
+		orphan.reported = false
 		orphan.unacknowledged += 1
 		if orphan.unacknowledged >= ORPHAN_LOST_CONNECTIONS {
 			log.warnf("rivet: letting go of the report that actor %s generation %d stopped: %d connections ended with it made and not acknowledged", orphan.actor_id, orphan.generation, orphan.unacknowledged)
@@ -520,28 +517,6 @@ state_session_lost_locked :: proc(envoy: ^Envoy) {
 			ordered_remove(&state.orphans, i)
 		}
 	}
-}
-
-// Lets go of orphans whose report this connection has not had acknowledged in ORPHAN_ACK_WAIT_MS: the engine had no use
-// for it. Called with the envoy's mutex held; returns when to look again.
-@(private)
-state_expire_orphans_locked :: proc(envoy: ^Envoy, now: i64, next_ms: i64) -> i64 {
-	next_ms := next_ms
-	state := &envoy.state
-	#reverse for orphan, i in state.orphans {
-		if orphan.reported_at_ms == 0 {
-			continue
-		}
-		due := orphan.reported_at_ms + ORPHAN_ACK_WAIT_MS
-		if now < due {
-			next_ms = min(next_ms, due)
-			continue
-		}
-		log.infof("rivet: the engine had no use for the report that actor %s generation %d stopped", orphan.actor_id, orphan.generation)
-		delete(orphan.actor_id, runtime.heap_allocator())
-		ordered_remove(&state.orphans, i)
-	}
-	return next_ms
 }
 
 // The envoy has taken a new key: what it hosted under the old one the engine has given up on. Called with the envoy's
