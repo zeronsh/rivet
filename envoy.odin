@@ -85,6 +85,17 @@ serve :: proc(registry: ^Registry, config: Config) -> Error {
 	return serve_in_task(registry, config, nil)
 }
 
+// Hosts the registry's actors as serve does, with the engine and the rest of the config read from the environment
+// (config_from_env): the entry point of a program that only serves actors, as RivetKit's `registry.start()` is. Without
+// RIVET_ENDPOINT it serves nothing, and returns .Not_Configured.
+start :: proc(registry: ^Registry) -> Error {
+	config, configured := config_from_env(context.temp_allocator)
+	if !configured {
+		return .Not_Configured
+	}
+	return serve(registry, config)
+}
+
 // How long, once the actors that still run are aborted as serve ends, their tasks are waited for. Those that wait through
 // async end at once; one that blocks its thread is left running after this.
 @(private)

@@ -21,6 +21,7 @@ Error :: union {
 	Remote_Error,
 	Transport_Error,
 	Codec_Error,
+	Config_Error,
 }
 
 Remote_Error :: struct {
@@ -50,6 +51,11 @@ Transport_Error :: enum {
 Codec_Error :: enum {
 	Encode_Failed,
 	Decode_Failed,
+}
+
+// What start finds missing in the environment.
+Config_Error :: enum {
+	Not_Configured, // no RIVET_ENDPOINT
 }
 
 INTERNAL_MESSAGE :: "An internal error occurred"
@@ -82,6 +88,8 @@ error_string :: proc(err: Error, allocator := context.temp_allocator) -> string 
 		return fmt.aprintf("transport: %v", value, allocator = allocator)
 	case Codec_Error:
 		return fmt.aprintf("codec: %v", value, allocator = allocator)
+	case Config_Error:
+		return fmt.aprintf("config: %v", value, allocator = allocator)
 	}
 	return ""
 }

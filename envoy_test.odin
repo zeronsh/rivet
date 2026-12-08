@@ -1197,3 +1197,17 @@ write_to_a_stalled_peer_waits_no_longer_than_the_lost_threshold :: proc(t: ^test
 	returned := served_drain(&s, 3_000)
 	testing.expect(t, returned != 0, "serve returns")
 }
+
+// With no engine in the environment, start serves nothing and says so, as RivetKit's start fails without an endpoint.
+@(test)
+start_without_an_engine_serves_nothing :: proc(t: ^testing.T) {
+	before, had := os.lookup_env("RIVET_ENDPOINT", context.temp_allocator)
+	testing.expect(t, os.unset_env("RIVET_ENDPOINT"))
+	defer if had {
+		testing.expect(t, os.set_env("RIVET_ENDPOINT", before) == nil)
+	}
+	registry: Registry
+	missing, is_config := start(&registry).(Config_Error)
+	testing.expect(t, is_config && missing == .Not_Configured)
+	testing.expect_value(t, error_string(Config_Error.Not_Configured), "config: Not_Configured")
+}

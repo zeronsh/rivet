@@ -82,7 +82,20 @@ on_increment :: proc(ctx: ^rivet.Context, vars: ^Vars, args: Increment) -> (coun
 }
 ```
 
-Serve it with `rivet.serve(&registry, config)` (`rivet.config_from_env()` reads `RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE` and `RIVET_POOL`), and call it with the typed client:
+A program that hosts actors registers them and starts, as RivetKit's `registry.start()` does:
+
+```odin
+main :: proc() {
+	registry: rivet.Registry
+	counter.register(&registry)
+	if err := rivet.start(&registry); err != nil {
+		log.fatalf("rivet: %s", rivet.error_string(err))
+		os.exit(1)
+	}
+}
+```
+
+`start` reads the engine from the environment (`RIVET_ENDPOINT`, `RIVET_TOKEN`, `RIVET_NAMESPACE`, `RIVET_POOL`, and the rest `rivet.config_from_env()` reads) and serves until the process is told to stop; without `RIVET_ENDPOINT` it returns `Config_Error.Not_Configured`. Give `rivet.serve(&registry, config)` a `Config` of your own instead to set it in code. Call the actor with the typed client:
 
 ```odin
 client, _ := rivet.client_from_env()
